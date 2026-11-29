@@ -62,6 +62,7 @@ const state = vi.hoisted(() => ({
 	audio: Buffer.alloc(8),
 	editRows: [] as unknown[],
 	speakerLabels: false,
+	since: undefined as string | undefined,
 	claim: null as Record<string, unknown> | null,
 	legacy: false,
 	claimRead: null as null | (() => Promise<void>),
@@ -85,6 +86,7 @@ vi.mock("@cap/env", () => ({
 		CAP_TRANSCRIPT_SPEAKER_LABELS_CANARY: state.speakerLabels
 			? `user-456/video-123/${videoRow.createdAt.getTime() - 1000}`
 			: undefined,
+		CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE: state.since,
 		NEXTAUTH_SECRET: "test-secret-with-enough-entropy",
 	}),
 }));
@@ -604,6 +606,7 @@ describe("transcribeVideoWorkflow", () => {
 		videoRow.storageIntegrationId = null;
 		videoRow.settings = null;
 		state.editRows = [];
+		state.since = undefined;
 		state.speakerLabels = false;
 		mocks.submit.mockReset();
 		state.claim = null;
@@ -1353,6 +1356,22 @@ describe("transcribeVideoWorkflow", () => {
 			expect.stringContaining("<v cap-speaker-A>"),
 			expect.anything(),
 		);
+	});
+
+	it("transcribes an edited post-cutoff recording on the ordinary path", async () => {
+		state.since = String(videoRow.createdAt.getTime() - 1000);
+		state.editRows = [{ videoId: "video-123" }];
+		const { transcribeVideoWorkflow } = await import("@/workflows/transcribe");
+		const error = await transcribeVideoWorkflow({
+			videoId: "video-123",
+			userId: "user-456",
+			aiGenerationEnabled: false,
+		}).then(
+			() => null,
+			(e: Error) => e,
+		);
+		expect(String(error?.message ?? "")).not.toMatch(/Speaker-label/);
+		expect(mocks.submit).not.toHaveBeenCalled();
 	});
 
 	it("keeps successful text when the labeled job returns no attribution", async () => {
