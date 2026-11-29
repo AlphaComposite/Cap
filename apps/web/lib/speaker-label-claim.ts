@@ -150,6 +150,9 @@ export function isSpeakerLabelCanary(video: {
 	ownerId: string;
 	createdAt: Date;
 }): boolean {
+	const labelsSince = serverEnv().CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE;
+	if (labelsSince && video.createdAt.getTime() >= Number(labelsSince))
+		return true;
 	const selection = speakerLabelSelection();
 	if (!selection) return false;
 	const [ownerId, videoId, since] = selection.split("/");

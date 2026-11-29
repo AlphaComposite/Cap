@@ -64,3 +64,20 @@ it.each(["*", "owner/*", "000000000000001/000000000000002/not-a-time"])(
 		expect(() => serverEnv()).toThrow();
 	},
 );
+
+it("accepts an exact epoch-ms production cutoff for new recordings", async () => {
+	process.env.CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE = "1795933310477";
+	const { serverEnv } = await import("../../../../packages/env/server");
+	expect(serverEnv().CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE).toBe("1795933310477");
+	expect(serverEnv().CAP_TRANSCRIPT_SPEAKER_LABELS).toBe(false);
+});
+
+it.each(["true", "0", "1795933310", "2026-11-29"])(
+	"rejects a non-epoch-ms cutoff %s",
+	async (since) => {
+		process.env.CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE = since;
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const { serverEnv } = await import("../../../../packages/env/server");
+		expect(() => serverEnv()).toThrow();
+	},
+);

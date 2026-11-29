@@ -114,6 +114,13 @@ function createServerEnv() {
 				.startsWith("/")
 				.optional()
 				.describe("Private write-once selector file for an isolated recording"),
+			CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE: z
+				.string()
+				.regex(/^[0-9]{13}$/)
+				.optional()
+				.describe(
+					"Speaker labels for recordings created at or after this epoch ms; older recordings are never backfilled",
+				),
 			ANTHROPIC_API_KEY: z.string().optional().describe("AI chat"),
 			OPENAI_API_KEY: z.string().optional().describe("AI summaries"),
 			GROQ_API_KEY: z.string().optional().describe("AI summaries"),
@@ -229,6 +236,8 @@ function createServerEnv() {
 				process.env.CAP_TRANSCRIPT_SPEAKER_LABELS_CANARY,
 			CAP_TRANSCRIPT_SPEAKER_LABELS_CANARY_FILE:
 				process.env.CAP_TRANSCRIPT_SPEAKER_LABELS_CANARY_FILE,
+			CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE:
+				process.env.CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE,
 			ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
 			OPENAI_API_KEY: process.env.OPENAI_API_KEY,
 			GROQ_API_KEY: process.env.GROQ_API_KEY,
