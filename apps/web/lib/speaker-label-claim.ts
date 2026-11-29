@@ -149,9 +149,17 @@ export function isSpeakerLabelCanary(video: {
 	id: string;
 	ownerId: string;
 	createdAt: Date;
+	source?: { type?: string } | null;
+	metadata?: { liveTranscript?: unknown } | null;
 }): boolean {
+	// The cutoff selects only sources loadSpeakerLabelSource can label; others keep ordinary transcription.
 	const labelsSince = serverEnv().CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE;
-	if (labelsSince && video.createdAt.getTime() >= Number(labelsSince))
+	if (
+		labelsSince &&
+		video.createdAt.getTime() >= Number(labelsSince) &&
+		video.source?.type === "webMP4" &&
+		video.metadata?.liveTranscript == null
+	)
 		return true;
 	const selection = speakerLabelSelection();
 	if (!selection) return false;

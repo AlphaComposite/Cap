@@ -70,16 +70,37 @@ it("limits selection to the named owner, new video, and cutoff", () => {
 	expect(isSpeakerLabelCanary(video)).toBe(false);
 });
 
-it("labels every recording created at or after the production cutoff, never older ones", () => {
+it("labels new browser recordings after the production cutoff, never older or unlabelable ones", () => {
 	const since = Date.now() - 86_400_000;
 	env.since = String(since);
-	const video = { id: "anyvideo0000001", ownerId: "anyowner0000001" };
+	const video = {
+		id: "anyvideo0000001",
+		ownerId: "anyowner0000001",
+		source: { type: "webMP4" },
+		metadata: {},
+	};
 	expect(isSpeakerLabelCanary({ ...video, createdAt: new Date(since) })).toBe(
 		true,
 	);
 	expect(isSpeakerLabelCanary({ ...video, createdAt: new Date() })).toBe(true);
 	expect(
 		isSpeakerLabelCanary({ ...video, createdAt: new Date(since - 1) }),
+	).toBe(false);
+	for (const type of ["desktopMP4", "desktopSegments", "local"]) {
+		expect(
+			isSpeakerLabelCanary({
+				...video,
+				source: { type },
+				createdAt: new Date(),
+			}),
+		).toBe(false);
+	}
+	expect(
+		isSpeakerLabelCanary({
+			...video,
+			metadata: { liveTranscript: { status: "active" } },
+			createdAt: new Date(),
+		}),
 	).toBe(false);
 	env.since = undefined;
 	expect(isSpeakerLabelCanary({ ...video, createdAt: new Date() })).toBe(false);
