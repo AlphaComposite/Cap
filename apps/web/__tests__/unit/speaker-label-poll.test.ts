@@ -7,7 +7,10 @@ import {
 	type SpeakerLabelClaim,
 } from "@/lib/speaker-label-claim";
 
-const env = vi.hoisted(() => ({ selection: undefined as string | undefined }));
+const env = vi.hoisted(() => ({
+	selection: undefined as string | undefined,
+	since: undefined as string | undefined,
+}));
 vi.mock("@cap/database", () => ({
 	db: () => {
 		throw new Error("No database in polling tests");
@@ -17,6 +20,7 @@ vi.mock("@cap/env", () => ({
 	serverEnv: () => ({
 		ASSEMBLY_API_KEY: "synthetic",
 		CAP_TRANSCRIPT_SPEAKER_LABELS_CANARY: env.selection,
+		CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE: env.since,
 	}),
 }));
 vi.mock("workflow", () => ({ FatalError: class extends Error {} }));
@@ -26,6 +30,7 @@ beforeEach(() => {
 	vi.useFakeTimers();
 	vi.setSystemTime(new Date("2026-11-25T08:00:00.000Z"));
 	env.selection = undefined;
+	env.since = undefined;
 	claim = {
 		state: "accepted",
 		videoId: "000000000000002",
@@ -63,6 +68,42 @@ it("limits selection to the named owner, new video, and cutoff", () => {
 	).toBe(false);
 	env.selection = `${claim.ownerId}/${claim.videoId}/${Date.now() - 3_600_001}`;
 	expect(isSpeakerLabelCanary(video)).toBe(false);
+});
+
+it("labels new browser recordings after the production cutoff, never older or unlabelable ones", () => {
+	const since = Date.now() - 86_400_000;
+	env.since = String(since);
+	const video = {
+		id: "anyvideo0000001",
+		ownerId: "anyowner0000001",
+		source: { type: "webMP4" },
+		metadata: {},
+	};
+	expect(isSpeakerLabelCanary({ ...video, createdAt: new Date(since) })).toBe(
+		true,
+	);
+	expect(isSpeakerLabelCanary({ ...video, createdAt: new Date() })).toBe(true);
+	expect(
+		isSpeakerLabelCanary({ ...video, createdAt: new Date(since - 1) }),
+	).toBe(false);
+	for (const type of ["desktopMP4", "desktopSegments", "local"]) {
+		expect(
+			isSpeakerLabelCanary({
+				...video,
+				source: { type },
+				createdAt: new Date(),
+			}),
+		).toBe(false);
+	}
+	expect(
+		isSpeakerLabelCanary({
+			...video,
+			metadata: { liveTranscript: { status: "active" } },
+			createdAt: new Date(),
+		}),
+	).toBe(false);
+	env.since = undefined;
+	expect(isSpeakerLabelCanary({ ...video, createdAt: new Date() })).toBe(false);
 });
 
 it.each(["queued", "processing"])(
