@@ -39,7 +39,7 @@ vi.mock("@cap/database/schema", () => ({
 	videoProcessingJobs: { table: "jobs", videoId: "videoId" },
 	comments: { table: "comments" },
 }));
-vi.mock("drizzle-orm", () => ({ and: vi.fn(), eq: vi.fn() }));
+vi.mock("drizzle-orm", () => ({ and: vi.fn(), eq: vi.fn(), sql: vi.fn() }));
 vi.mock("@cap/env", () => ({ serverEnv: mocks.env }));
 vi.mock("@cap/web-backend", () => ({
 	Storage: { getAccessForVideo: mocks.access },
@@ -51,6 +51,7 @@ vi.mock("@cap/web-backend/src/Storage/index", () => ({
 vi.mock("@cap/web-backend/src/Aws", () => ({ AwsCredentials: {} }));
 vi.mock("workflow", () => ({
 	FatalError: class FatalError extends Error {},
+	RetryableError: class RetryableError extends Error {},
 	sleep: vi.fn(),
 }));
 vi.mock("@aws-sdk/client-cloudfront", () => ({
@@ -118,6 +119,7 @@ let video: {
 let events: string[];
 let updates: Record<string, unknown>[];
 let reorderSourceKeys: boolean;
+let speakerLabelRows: unknown[];
 const operation = {
 	token: "11111111-1111-4111-8111-111111111111",
 	startedAt: "2026-09-08T12:00:00.000Z",
@@ -179,10 +181,15 @@ function createClient() {
 				}),
 			};
 		},
+		// Raw SQL here is only the speaker-label claim lookup.
+		execute: async () => [speakerLabelRows],
 		insert() {
 			return {
 				values: () => ({
-					onDuplicateKeyUpdate: async () => [{ affectedRows: 1 }],
+					onDuplicateKeyUpdate: async () => {
+						events.push("insert-edit");
+						return [{ affectedRows: 1 }];
+					},
 				}),
 			};
 		},
@@ -206,6 +213,7 @@ function createClient() {
 
 beforeEach(() => {
 	reorderSourceKeys = false;
+	speakerLabelRows = [];
 	video = {
 		id: "video",
 		ownerId: "user",
@@ -928,5 +936,88 @@ describe("edit dispatch acceptance", () => {
 		await expect(
 			startMediaServerEditJob("https://media.test", { videoId: "video" }),
 		).resolves.toEqual({ status: "accepted", jobId: "worker-1" });
+	});
+});
+
+describe("edit commit during a speaker-labeled transcript start (vk-90)", () => {
+	const claim = {
+		videoId: "video",
+		ownerId: "user",
+		bucket: null,
+		storageIntegrationId: null,
+		language: "auto",
+		token: "22222222-2222-4222-8222-222222222222",
+	};
+	const pendingEdit = () => {
+		video.source = { type: "webMP4" };
+		video.transcriptionStatus = "PROCESSING";
+		video.metadata = {
+			editProcessing: {
+				...operation,
+				ownerId: video.ownerId,
+				bucket: video.bucket,
+				storageIntegrationId: video.storageIntegrationId,
+				sourceKey,
+				source: JSON.stringify(video.source),
+				dispatch: "accepted",
+			},
+		};
+	};
+	const commit = () =>
+		saveEditResultAndComplete(
+			"video",
+			sourceKey,
+			editSpec,
+			editSpec,
+			metadata,
+			operation,
+		);
+
+	it.each([
+		["reserved", { ...claim, state: "reserved" }],
+		[
+			"submitting",
+			{
+				...claim,
+				state: "submitting",
+				sourceKey: "private/source/video/original",
+				sourceSha256: "a".repeat(64),
+				deadlineMs: 1,
+			},
+		],
+	])(
+		"waits while the labeled job is %s, without committing the edit",
+		async (_, payload) => {
+			pendingEdit();
+			speakerLabelRows = [{ payload }];
+			await expect(commit()).rejects.toThrow("transcript is starting");
+			expect(events).not.toContain("insert-edit");
+		},
+	);
+
+	it("commits once AssemblyAI accepted the job, and when no labeled job holds the recording", async () => {
+		pendingEdit();
+		speakerLabelRows = [
+			{
+				payload: {
+					...claim,
+					state: "accepted",
+					sourceKey: "private/source/video/original",
+					sourceSha256: "a".repeat(64),
+					deadlineMs: 1,
+					transcriptId: "job",
+				},
+			},
+		];
+		await commit();
+		expect(events).toContain("insert-edit");
+	});
+
+	it("does not hold edits for a labeled job that already ended", async () => {
+		pendingEdit();
+		video.transcriptionStatus = "ERROR";
+		speakerLabelRows = [{ payload: { ...claim, state: "reserved" } }];
+		await commit();
+		expect(events).toContain("insert-edit");
 	});
 });

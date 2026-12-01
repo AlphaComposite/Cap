@@ -21,7 +21,7 @@ import { Storage } from "@cap/web-backend/src/Storage/index";
 import { Video } from "@cap/web-domain";
 import { eq } from "drizzle-orm";
 import { Effect, Option } from "effect";
-import { FatalError, sleep } from "workflow";
+import { FatalError, RetryableError, sleep } from "workflow";
 import { retireDesktopRecordingJobForOutputReplacement } from "@/lib/desktop-recording-jobs";
 import {
 	type EditTranscript,
@@ -32,6 +32,10 @@ import {
 } from "@/lib/edit-transcript";
 import { decryptEditTranscriptObject } from "@/lib/edit-transcript-storage";
 import { startAiGeneration } from "@/lib/generate-ai";
+import {
+	SPEAKER_LABEL_EDIT_HOLD,
+	speakerLabelHoldsEdits,
+} from "@/lib/speaker-label-claim";
 import { transcribeVideo } from "@/lib/transcribe";
 import {
 	clearFailedEdit,
@@ -837,6 +841,17 @@ export async function saveEditResultAndComplete(
 			if (upload.phase !== "complete")
 				throw new FatalError("Edit output is not complete");
 			if (state.resultCommitted) return;
+			if (
+				await speakerLabelHoldsEdits(
+					videoId,
+					lockedVideo.transcriptionStatus,
+					tx,
+				)
+			) {
+				throw new RetryableError(SPEAKER_LABEL_EDIT_HOLD, {
+					retryAfter: "5 seconds",
+				});
+			}
 			await retireDesktopRecordingJobForOutputReplacement(tx, {
 				videoId: video.id,
 				userId: video.ownerId,
@@ -956,6 +971,8 @@ export async function saveEditResultAndComplete(
 	);
 	return { transcriptRemapped };
 }
+// A labeled transcript start can hold the commit for up to ~5 minutes (matches prepareSpeakerLabelSource).
+saveEditResultAndComplete.maxRetries = 60;
 
 async function completeEditProcessing(
 	videoId: string,

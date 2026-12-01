@@ -196,6 +196,21 @@ export async function loadSpeakerLabelClaim(
 	return parsed.data;
 }
 
+export const SPEAKER_LABEL_EDIT_HOLD =
+	"The transcript is starting. Try saving again in a few seconds.";
+
+// Call under the recording row lock. Preparing a labeled job rejects edited sources, so an edit
+// committed before AssemblyAI accepts the job would fail that transcript: edits wait instead.
+export async function speakerLabelHoldsEdits(
+	videoId: string,
+	transcriptionStatus: string | null,
+	executor: Executor,
+) {
+	if (transcriptionStatus !== "PROCESSING") return false;
+	const claim = await loadSpeakerLabelClaim(videoId, executor);
+	return claim !== null && claim.state !== "accepted";
+}
+
 export async function loadSpeakerLabelSource(
 	videoId: string,
 	ownerId: string,
