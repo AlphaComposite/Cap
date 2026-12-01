@@ -197,6 +197,7 @@ export async function loadSpeakerLabelClaim(
 }
 
 const SPEAKER_LABEL_RESERVATION_HOLD_S = 2 * 60 * 60;
+const SPEAKER_LABEL_SAVE_GRACE_MS = 30 * 60 * 1000;
 export const SPEAKER_LABEL_EDIT_HOLD =
 	"The speaker-labeled transcript is still processing. Try saving again in a minute.";
 
@@ -212,7 +213,9 @@ export async function speakerLabelHoldsEdits(
 	if (claim === null) return false;
 	// Polling and saving re-check the source too, so an accepted job holds until it completes. Submitting
 	// and accepted jobs end at their deadline (it starts after preparation; polling stops there).
-	if (claim.state !== "reserved") return Date.now() < claim.deadlineMs;
+	// ponytail: saving can start just before the deadline, so the hold runs 30 min past it.
+	if (claim.state !== "reserved")
+		return Date.now() < claim.deadlineMs + SPEAKER_LABEL_SAVE_GRACE_MS;
 	// ponytail: a reservation holds for at most 2 h, far beyond any live preparation/extraction (prepare
 	// retries ~5 min). Past that the job is dead, and a dead reservation would otherwise hold edits forever
 	// (its recovery rerun refuses the unknown claim without leaving PROCESSING). Reconciling it is separate.

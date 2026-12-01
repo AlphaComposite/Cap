@@ -880,7 +880,8 @@ export async function publishInstantFinishRevision(
 		} catch (error) {
 			if (
 				!(error instanceof RevisionPublicationError) ||
-				error.status !== 409
+				error.status !== 409 ||
+				error.message === SPEAKER_LABEL_EDIT_HOLD
 			) {
 				throw error;
 			}

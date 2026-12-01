@@ -1020,7 +1020,7 @@ describe("edit commit during a speaker-labeled transcript start (vk-90)", () => 
 					state: "submitting",
 					sourceKey: "private/source/video/original",
 					sourceSha256: "a".repeat(64),
-					deadlineMs: Date.now() - 1,
+					deadlineMs: Date.now() - 31 * 60 * 1000,
 				},
 			},
 		];

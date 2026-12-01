@@ -973,7 +973,7 @@ export async function saveEditResultAndComplete(
 	return { transcriptRemapped };
 }
 
-// Waits (up to ~5 minutes, like prepareSpeakerLabelSource) while a labeled transcript is starting,
+// Waits while a speaker-labeled transcript is in flight,
 // so the commit step keeps its default retries. The commit re-checks under its own lock.
 export async function waitForSpeakerLabelAcceptance(videoId: string) {
 	"use step";
@@ -994,7 +994,8 @@ export async function waitForSpeakerLabelAcceptance(videoId: string) {
 		}
 	});
 }
-waitForSpeakerLabelAcceptance.maxRetries = 60;
+// ponytail: ~55 min at 5 s covers a normal labeled job (20 min deadline + save); longer holds fail the edit for a user retry.
+waitForSpeakerLabelAcceptance.maxRetries = 660;
 
 async function completeEditProcessing(
 	videoId: string,
