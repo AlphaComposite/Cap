@@ -209,7 +209,9 @@ export async function speakerLabelHoldsEdits(
 	if (transcriptionStatus !== "PROCESSING") return false;
 	const claim = await loadSpeakerLabelClaim(videoId, executor);
 	if (claim === null || claim.state === "accepted") return false;
-	// ponytail: a claim stuck past the label deadline stops holding edits; reconciling it is separate.
+	// A submission holds until its own HTTP deadline, which starts after preparation.
+	if (claim.state === "submitting") return Date.now() < claim.deadlineMs;
+	// ponytail: a reservation stuck past the label deadline stops holding edits; reconciling it is separate.
 	const [row] = rows(
 		await executor.execute(sql`
 		SELECT createdAt >= NOW(3) - INTERVAL ${SPEAKER_LABEL_DEADLINE_MS / 1000} SECOND AS fresh
