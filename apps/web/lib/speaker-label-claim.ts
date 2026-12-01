@@ -211,14 +211,10 @@ export async function speakerLabelHoldsEdits(
 	if (claim === null || claim.state === "accepted") return false;
 	// A submission holds until its own HTTP deadline, which starts after preparation.
 	if (claim.state === "submitting") return Date.now() < claim.deadlineMs;
-	// ponytail: a reservation stuck past the label deadline stops holding edits; reconciling it is separate.
-	const [row] = rows(
-		await executor.execute(sql`
-		SELECT createdAt >= NOW(3) - INTERVAL ${SPEAKER_LABEL_DEADLINE_MS / 1000} SECOND AS fresh
-		FROM outbox WHERE videoId = ${videoId} AND job = ${SPEAKER_LABEL_JOB}
-	`),
-	);
-	return Number(row?.fresh) === 1;
+	// A reservation holds while PROCESSING: preparation/extraction has no shorter safe bound. A dead
+	// workflow is ended by stalled-transcription recovery (held saves add no upload row), whose rerun
+	// refuses the unknown reservation and marks ERROR, which releases the hold.
+	return true;
 }
 
 export async function loadSpeakerLabelSource(

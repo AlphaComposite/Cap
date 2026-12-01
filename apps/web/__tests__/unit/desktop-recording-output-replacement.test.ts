@@ -990,10 +990,8 @@ describe("edit commit during a speaker-labeled transcript start (vk-90)", () => 
 		"waits while the labeled job is %s, without committing the edit",
 		async (_, payload) => {
 			pendingEdit();
-			// fresh: 0 proves a live submission holds by its own deadline, not the reservation age.
-			speakerLabelRows = [
-				{ payload, fresh: payload.state === "reserved" ? 1 : 0 },
-			];
+			// Hold is independent of reservation age (fresh: 0).
+			speakerLabelRows = [{ payload, fresh: 0 }];
 			await expect(waitForSpeakerLabelAcceptance("video")).rejects.toThrow(
 				"transcript is starting",
 			);
@@ -1002,28 +1000,23 @@ describe("edit commit during a speaker-labeled transcript start (vk-90)", () => 
 		},
 	);
 
-	it.each([
-		["reservation", { ...claim, state: "reserved" }],
-		[
-			"submission",
+	it("stops holding edits for a submission past its deadline", async () => {
+		pendingEdit();
+		speakerLabelRows = [
 			{
-				...claim,
-				state: "submitting",
-				sourceKey: "private/source/video/original",
-				sourceSha256: "a".repeat(64),
-				deadlineMs: Date.now() - 1,
+				payload: {
+					...claim,
+					state: "submitting",
+					sourceKey: "private/source/video/original",
+					sourceSha256: "a".repeat(64),
+					deadlineMs: Date.now() - 1,
+				},
 			},
-		],
-	])(
-		"stops holding edits for a %s stuck past the label deadline",
-		async (_, payload) => {
-			pendingEdit();
-			speakerLabelRows = [{ payload, fresh: 0 }];
-			await waitForSpeakerLabelAcceptance("video");
-			await commit();
-			expect(events).toContain("insert-edit");
-		},
-	);
+		];
+		await waitForSpeakerLabelAcceptance("video");
+		await commit();
+		expect(events).toContain("insert-edit");
+	});
 
 	it("commits once AssemblyAI accepted the job, and when no labeled job holds the recording", async () => {
 		pendingEdit();
