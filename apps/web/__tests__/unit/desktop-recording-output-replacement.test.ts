@@ -107,6 +107,7 @@ let video: {
 	ownerId: string;
 	bucket: string | null;
 	storageIntegrationId: string | null;
+	transcriptionStatus?: string | null;
 	source: {
 		type: string;
 		outputKey?: string;
