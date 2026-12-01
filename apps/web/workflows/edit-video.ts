@@ -21,7 +21,7 @@ import { Storage } from "@cap/web-backend/src/Storage/index";
 import { Video } from "@cap/web-domain";
 import { eq } from "drizzle-orm";
 import { Effect, Option } from "effect";
-import { FatalError, sleep } from "workflow";
+import { FatalError, RetryableError, sleep } from "workflow";
 import { retireDesktopRecordingJobForOutputReplacement } from "@/lib/desktop-recording-jobs";
 import {
 	type EditTranscript,
@@ -32,6 +32,10 @@ import {
 } from "@/lib/edit-transcript";
 import { decryptEditTranscriptObject } from "@/lib/edit-transcript-storage";
 import { startAiGeneration } from "@/lib/generate-ai";
+import {
+	SPEAKER_LABEL_EDIT_HOLD,
+	speakerLabelHoldsEdits,
+} from "@/lib/speaker-label-claim";
 import { transcribeVideo } from "@/lib/transcribe";
 import {
 	clearFailedEdit,
@@ -152,6 +156,7 @@ export async function editVideoWorkflow(
 			operation,
 		);
 		await invalidateEditedVideoCache(videoId, editSpec);
+		await waitForSpeakerLabelAcceptance(videoId);
 		const { transcriptRemapped } = await saveEditResultAndComplete(
 			videoId,
 			sourceKey,
@@ -837,6 +842,17 @@ export async function saveEditResultAndComplete(
 			if (upload.phase !== "complete")
 				throw new FatalError("Edit output is not complete");
 			if (state.resultCommitted) return;
+			if (
+				await speakerLabelHoldsEdits(
+					videoId,
+					lockedVideo.transcriptionStatus,
+					tx,
+				)
+			) {
+				throw new RetryableError(SPEAKER_LABEL_EDIT_HOLD, {
+					retryAfter: "5 seconds",
+				});
+			}
 			await retireDesktopRecordingJobForOutputReplacement(tx, {
 				videoId: video.id,
 				userId: video.ownerId,
@@ -956,6 +972,30 @@ export async function saveEditResultAndComplete(
 	);
 	return { transcriptRemapped };
 }
+
+// Waits while a speaker-labeled transcript is in flight,
+// so the commit step keeps its default retries. The commit re-checks under its own lock.
+export async function waitForSpeakerLabelAcceptance(videoId: string) {
+	"use step";
+
+	await db().transaction(async (tx) => {
+		const [video] = await tx
+			.select({ transcriptionStatus: videos.transcriptionStatus })
+			.from(videos)
+			.where(eq(videos.id, videoId as Video.VideoId))
+			.for("update");
+		if (
+			video &&
+			(await speakerLabelHoldsEdits(videoId, video.transcriptionStatus, tx))
+		) {
+			throw new RetryableError(SPEAKER_LABEL_EDIT_HOLD, {
+				retryAfter: "5 seconds",
+			});
+		}
+	});
+}
+// ponytail: ~55 min at 5 s covers a normal labeled job (20 min deadline + save); longer holds fail the edit for a user retry.
+waitForSpeakerLabelAcceptance.maxRetries = 660;
 
 async function completeEditProcessing(
 	videoId: string,

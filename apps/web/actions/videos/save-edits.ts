@@ -18,6 +18,10 @@ import { assertLegacyEditsQuiescent } from "@/lib/legacy-video-edit-recovery";
 import { resolveRollbackSourceKey } from "@/lib/revision-publication-read";
 import { runPromise } from "@/lib/server";
 import {
+	SPEAKER_LABEL_EDIT_HOLD,
+	speakerLabelHoldsEdits,
+} from "@/lib/speaker-label-claim";
+import {
 	clearPendingEdit,
 	type EditOperation,
 } from "@/lib/video-edit-operation";
@@ -151,6 +155,11 @@ async function markEditProcessing({
 			JSON.stringify(current.source) !== JSON.stringify(video.source)
 		) {
 			throw new Error("Video changed before the edit could start");
+		}
+		if (
+			await speakerLabelHoldsEdits(video.id, current.transcriptionStatus, tx)
+		) {
+			throw new Error(SPEAKER_LABEL_EDIT_HOLD);
 		}
 		const [upload] = await tx
 			.select()
