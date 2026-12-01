@@ -996,9 +996,9 @@ describe("edit commit during a speaker-labeled transcript start (vk-90)", () => 
 				{ payload, live: payload.state === "reserved" ? 1 : 0 },
 			];
 			await expect(waitForSpeakerLabelAcceptance("video")).rejects.toThrow(
-				"transcript is starting",
+				"transcript is still processing",
 			);
-			await expect(commit()).rejects.toThrow("transcript is starting");
+			await expect(commit()).rejects.toThrow("transcript is still processing");
 			expect(events).not.toContain("insert-edit");
 		},
 	);
@@ -1029,7 +1029,7 @@ describe("edit commit during a speaker-labeled transcript start (vk-90)", () => 
 		expect(events).toContain("insert-edit");
 	});
 
-	it("commits once AssemblyAI accepted the job, and when no labeled job holds the recording", async () => {
+	it("waits while an accepted job is still polling or saving", async () => {
 		pendingEdit();
 		speakerLabelRows = [
 			{
@@ -1038,11 +1038,36 @@ describe("edit commit during a speaker-labeled transcript start (vk-90)", () => 
 					state: "accepted",
 					sourceKey: "private/source/video/original",
 					sourceSha256: "a".repeat(64),
-					deadlineMs: 1,
+					deadlineMs: Date.now() + 60_000,
 					transcriptId: "job",
 				},
 			},
 		];
+		await expect(commit()).rejects.toThrow("transcript is still processing");
+		expect(events).not.toContain("insert-edit");
+	});
+
+	it("commits once the labeled transcript completed", async () => {
+		pendingEdit();
+		video.transcriptionStatus = "COMPLETE";
+		speakerLabelRows = [
+			{
+				payload: {
+					...claim,
+					state: "accepted",
+					sourceKey: "private/source/video/original",
+					sourceSha256: "a".repeat(64),
+					deadlineMs: Date.now() + 60_000,
+					transcriptId: "job",
+				},
+			},
+		];
+		await commit();
+		expect(events).toContain("insert-edit");
+	});
+
+	it("commits when no labeled job holds the recording", async () => {
+		pendingEdit();
 		await commit();
 		expect(events).toContain("insert-edit");
 	});

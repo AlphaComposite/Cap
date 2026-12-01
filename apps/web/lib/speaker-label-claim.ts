@@ -198,7 +198,7 @@ export async function loadSpeakerLabelClaim(
 
 const SPEAKER_LABEL_RESERVATION_HOLD_S = 2 * 60 * 60;
 export const SPEAKER_LABEL_EDIT_HOLD =
-	"The transcript is starting. Try saving again in a few seconds.";
+	"The speaker-labeled transcript is still processing. Try saving again in a minute.";
 
 // Call under the recording row lock. Preparing a labeled job rejects edited sources, so an edit
 // committed before AssemblyAI accepts the job would fail that transcript: edits wait instead.
@@ -209,9 +209,10 @@ export async function speakerLabelHoldsEdits(
 ) {
 	if (transcriptionStatus !== "PROCESSING") return false;
 	const claim = await loadSpeakerLabelClaim(videoId, executor);
-	if (claim === null || claim.state === "accepted") return false;
-	// A submission holds until its own HTTP deadline, which starts after preparation.
-	if (claim.state === "submitting") return Date.now() < claim.deadlineMs;
+	if (claim === null) return false;
+	// Polling and saving re-check the source too, so an accepted job holds until it completes. Submitting
+	// and accepted jobs end at their deadline (it starts after preparation; polling stops there).
+	if (claim.state !== "reserved") return Date.now() < claim.deadlineMs;
 	// ponytail: a reservation holds for at most 2 h, far beyond any live preparation/extraction (prepare
 	// retries ~5 min). Past that the job is dead, and a dead reservation would otherwise hold edits forever
 	// (its recovery rerun refuses the unknown claim without leaving PROCESSING). Reconciling it is separate.
