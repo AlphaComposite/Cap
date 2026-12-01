@@ -196,6 +196,7 @@ export async function loadSpeakerLabelClaim(
 	return parsed.data;
 }
 
+const SPEAKER_LABEL_RESERVATION_HOLD_S = 2 * 60 * 60;
 export const SPEAKER_LABEL_EDIT_HOLD =
 	"The transcript is starting. Try saving again in a few seconds.";
 
@@ -211,10 +212,16 @@ export async function speakerLabelHoldsEdits(
 	if (claim === null || claim.state === "accepted") return false;
 	// A submission holds until its own HTTP deadline, which starts after preparation.
 	if (claim.state === "submitting") return Date.now() < claim.deadlineMs;
-	// A reservation holds while PROCESSING: preparation/extraction has no shorter safe bound. A dead
-	// workflow is ended by stalled-transcription recovery (held saves add no upload row), whose rerun
-	// refuses the unknown reservation and marks ERROR, which releases the hold.
-	return true;
+	// ponytail: a reservation holds for at most 2 h, far beyond any live preparation/extraction (prepare
+	// retries ~5 min). Past that the job is dead, and a dead reservation would otherwise hold edits forever
+	// (its recovery rerun refuses the unknown claim without leaving PROCESSING). Reconciling it is separate.
+	const [row] = rows(
+		await executor.execute(sql`
+		SELECT createdAt >= NOW(3) - INTERVAL ${SPEAKER_LABEL_RESERVATION_HOLD_S} SECOND AS live
+		FROM outbox WHERE videoId = ${videoId} AND job = ${SPEAKER_LABEL_JOB}
+	`),
+	);
+	return Number(row?.live) === 1;
 }
 
 export async function loadSpeakerLabelSource(

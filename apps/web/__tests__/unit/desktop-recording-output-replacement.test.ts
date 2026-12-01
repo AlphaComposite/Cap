@@ -990,8 +990,10 @@ describe("edit commit during a speaker-labeled transcript start (vk-90)", () => 
 		"waits while the labeled job is %s, without committing the edit",
 		async (_, payload) => {
 			pendingEdit();
-			// Hold is independent of reservation age (fresh: 0).
-			speakerLabelRows = [{ payload, fresh: 0 }];
+			// A submission holds by its own deadline (live: 0 = reservation past the 2 h ceiling).
+			speakerLabelRows = [
+				{ payload, live: payload.state === "reserved" ? 1 : 0 },
+			];
 			await expect(waitForSpeakerLabelAcceptance("video")).rejects.toThrow(
 				"transcript is starting",
 			);
@@ -999,6 +1001,14 @@ describe("edit commit during a speaker-labeled transcript start (vk-90)", () => 
 			expect(events).not.toContain("insert-edit");
 		},
 	);
+
+	it("stops holding edits for a reservation past the 2 h ceiling", async () => {
+		pendingEdit();
+		speakerLabelRows = [{ payload: { ...claim, state: "reserved" }, live: 0 }];
+		await waitForSpeakerLabelAcceptance("video");
+		await commit();
+		expect(events).toContain("insert-edit");
+	});
 
 	it("stops holding edits for a submission past its deadline", async () => {
 		pendingEdit();
