@@ -156,6 +156,7 @@ export async function editVideoWorkflow(
 			operation,
 		);
 		await invalidateEditedVideoCache(videoId, editSpec);
+		await waitForSpeakerLabelAcceptance(videoId);
 		const { transcriptRemapped } = await saveEditResultAndComplete(
 			videoId,
 			sourceKey,
@@ -971,8 +972,29 @@ export async function saveEditResultAndComplete(
 	);
 	return { transcriptRemapped };
 }
-// A labeled transcript start can hold the commit for up to ~5 minutes (matches prepareSpeakerLabelSource).
-saveEditResultAndComplete.maxRetries = 60;
+
+// Waits (up to ~5 minutes, like prepareSpeakerLabelSource) while a labeled transcript is starting,
+// so the commit step keeps its default retries. The commit re-checks under its own lock.
+export async function waitForSpeakerLabelAcceptance(videoId: string) {
+	"use step";
+
+	await db().transaction(async (tx) => {
+		const [video] = await tx
+			.select({ transcriptionStatus: videos.transcriptionStatus })
+			.from(videos)
+			.where(eq(videos.id, videoId as Video.VideoId))
+			.for("update");
+		if (
+			video &&
+			(await speakerLabelHoldsEdits(videoId, video.transcriptionStatus, tx))
+		) {
+			throw new RetryableError(SPEAKER_LABEL_EDIT_HOLD, {
+				retryAfter: "5 seconds",
+			});
+		}
+	});
+}
+waitForSpeakerLabelAcceptance.maxRetries = 60;
 
 async function completeEditProcessing(
 	videoId: string,

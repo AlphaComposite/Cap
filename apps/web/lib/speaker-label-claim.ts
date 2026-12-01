@@ -208,7 +208,15 @@ export async function speakerLabelHoldsEdits(
 ) {
 	if (transcriptionStatus !== "PROCESSING") return false;
 	const claim = await loadSpeakerLabelClaim(videoId, executor);
-	return claim !== null && claim.state !== "accepted";
+	if (claim === null || claim.state === "accepted") return false;
+	// ponytail: a claim stuck past the label deadline stops holding edits; reconciling it is separate.
+	const [row] = rows(
+		await executor.execute(sql`
+		SELECT createdAt >= NOW(3) - INTERVAL ${SPEAKER_LABEL_DEADLINE_MS / 1000} SECOND AS fresh
+		FROM outbox WHERE videoId = ${videoId} AND job = ${SPEAKER_LABEL_JOB}
+	`),
+	);
+	return Number(row?.fresh) === 1;
 }
 
 export async function loadSpeakerLabelSource(

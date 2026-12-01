@@ -92,6 +92,10 @@ import {
 	assertFinishInventoryClear,
 	assertFinishSourceKey,
 } from "@/lib/source-relocation";
+import {
+	SPEAKER_LABEL_EDIT_HOLD,
+	speakerLabelHoldsEdits,
+} from "@/lib/speaker-label-claim";
 
 export type { InstantFinishPublicationDto as RevisionPublicationDto } from "@/lib/revision-publication-read";
 export {
@@ -1940,6 +1944,9 @@ export async function restoreRetainedIdentity(
 				409,
 				"Restore source or CURRENT changed during readback",
 			);
+		}
+		if (await speakerLabelHoldsEdits(video.id, video.transcriptionStatus, tx)) {
+			throw new RevisionPublicationError(409, SPEAKER_LABEL_EDIT_HOLD);
 		}
 		if (
 			options.baseGeneration !== undefined &&

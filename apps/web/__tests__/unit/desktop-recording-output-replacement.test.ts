@@ -99,6 +99,7 @@ import {
 	saveEditResultAndComplete,
 	startMediaServerEditJob,
 	verifyRenderedEditOutput,
+	waitForSpeakerLabelAcceptance,
 } from "@/workflows/edit-video";
 
 let video: {
@@ -989,11 +990,22 @@ describe("edit commit during a speaker-labeled transcript start (vk-90)", () => 
 		"waits while the labeled job is %s, without committing the edit",
 		async (_, payload) => {
 			pendingEdit();
-			speakerLabelRows = [{ payload }];
+			speakerLabelRows = [{ payload, fresh: 1 }];
+			await expect(waitForSpeakerLabelAcceptance("video")).rejects.toThrow(
+				"transcript is starting",
+			);
 			await expect(commit()).rejects.toThrow("transcript is starting");
 			expect(events).not.toContain("insert-edit");
 		},
 	);
+
+	it("stops holding edits for a claim stuck past the label deadline", async () => {
+		pendingEdit();
+		speakerLabelRows = [{ payload: { ...claim, state: "reserved" }, fresh: 0 }];
+		await waitForSpeakerLabelAcceptance("video");
+		await commit();
+		expect(events).toContain("insert-edit");
+	});
 
 	it("commits once AssemblyAI accepted the job, and when no labeled job holds the recording", async () => {
 		pendingEdit();
