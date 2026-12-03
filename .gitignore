@@ -83,9 +83,10 @@ analysis/plans/
 .ralphy
 tmp/
 
-# Beads / Dolt files (added by bd init)
+# Local databases
 .dolt/
 *.db
+# Retired Beads data in older clones: never commit it (may hold a credential key)
+.beads/
 .beads-credential-key
-.beads/proxieddb/
 *.gate.lock*
