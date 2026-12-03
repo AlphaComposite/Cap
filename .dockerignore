@@ -13,3 +13,4 @@ cap-ai.env.template
 apps/web/.well-known
 **/RECOVERY*.md
 **/SESSION*.md
+.beads

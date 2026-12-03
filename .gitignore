@@ -86,3 +86,7 @@ tmp/
 # Local databases
 .dolt/
 *.db
+# Retired Beads data in older clones: never commit it (may hold a credential key)
+.beads/
+.beads-credential-key
+*.gate.lock*
