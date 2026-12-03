@@ -185,18 +185,25 @@ describe("edited-download actual HttpApi handler", () => {
 		expect(rejected.status).toBe(416);
 		expect(rejected.headers.get("cache-control")).toBe("private, no-store");
 	});
-	it.each([
-		"anonymous",
-		"permission",
-		"policy",
-		"revoked",
-		"superseded",
-		"missing-receipt",
-	])(
+	// The route defers viewer identity to VideosPolicy under optional auth (real
+	// anonymous/password/org rules: videos-policy.test.ts); here the policy is
+	// mocked, so this pins only that no session or membership is demanded.
+	it("streams to a policy-allowed viewer with no session or membership", async () => {
+		state.user = false;
+		state.permitted = false;
+		const response = await GET(request());
+		expect(response.status).toBe(200);
+		expect(await response.text()).toBe("edited-bytes");
+	});
+	it("denies an anonymous viewer the video's policy hides", async () => {
+		state.user = false;
+		state.viewable = false;
+		expect([401, 403]).toContain((await GET(request())).status);
+		expect(state.calls).toBe(0);
+	});
+	it.each(["policy", "revoked", "superseded", "missing-receipt"])(
 		"denies %s without any original fallback or storage read",
 		async (scenario) => {
-			if (scenario === "anonymous") state.user = false;
-			if (scenario === "permission") state.permitted = false;
 			if (scenario === "policy") state.viewable = false;
 			if (scenario === "revoked") state.epoch = 4;
 			if (scenario === "superseded") state.current = false;

@@ -1,6 +1,5 @@
-import { getCurrentUser } from "@cap/database/auth/session";
 import { provideOptionalAuth, VideosPolicy } from "@cap/web-backend";
-import { User, Video } from "@cap/web-domain";
+import { Video } from "@cap/web-domain";
 import {
 	HttpApi,
 	HttpApiBuilder,
@@ -14,7 +13,6 @@ import { streamDurableDownload } from "@/lib/revision-download-artifact";
 import { readCurrentDownload } from "@/lib/revision-media-grant";
 import { verifyRevisionMediaGrant } from "@/lib/revision-media-token";
 import { apiToHandler } from "@/lib/server";
-import { canUserDownloadVideo } from "@/lib/video-download-permissions";
 
 export const dynamic = "force-dynamic";
 
@@ -41,8 +39,6 @@ function editedDownload(request: Request) {
 		)
 			return denied(403);
 		const policy = yield* VideosPolicy;
-		const user = yield* Effect.promise(getCurrentUser);
-		if (!user) return denied(401);
 		const authorize = Effect.gen(function* () {
 			const current = yield* Effect.promise(() => readCurrentDownload(videoId));
 			if (
@@ -59,15 +55,9 @@ function editedDownload(request: Request) {
 					Effect.map(Option.isSome),
 					Effect.catchAll(() => Effect.succeed(false)),
 				);
-			if (!viewable) return null;
-			const allowed = yield* Effect.promise(() =>
-				canUserDownloadVideo({
-					userId: user.id,
-					ownerId: User.UserId.make(current.ownerId),
-					videoId: Video.VideoId.make(videoId),
-				}),
-			);
-			return allowed ? current : null;
+			// Anyone who may view the share page may download its current edit,
+			// signed in or not; the grant itself was issued only to such viewers.
+			return viewable ? current : null;
 		});
 		const current = yield* authorize;
 		if (!current) return denied(403);
