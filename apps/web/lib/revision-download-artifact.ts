@@ -55,6 +55,14 @@ function transientDownloadError(error: unknown, depth = 0): boolean {
 		cause?: unknown;
 	};
 	const status = failure.$metadata?.httpStatusCode;
+	if (
+		status !== undefined &&
+		status >= 400 &&
+		status <= 499 &&
+		status !== 408 &&
+		status !== 429
+	)
+		return false;
 	return (
 		(status !== undefined && status >= 500 && status <= 599) ||
 		[

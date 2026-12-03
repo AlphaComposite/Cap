@@ -282,6 +282,22 @@ describe("immutable verified edited artifacts", () => {
 			).toHaveLength(1);
 		},
 	);
+	it.each([
+		{ name: "AbortError", $metadata: { httpStatusCode: 400 } },
+		{ name: "TimeoutError", $metadata: { httpStatusCode: 403 } },
+		{ name: "InternalError", $metadata: { httpStatusCode: 400 } },
+		{ name: "ServiceUnavailable", $metadata: { httpStatusCode: 403 } },
+		{
+			$metadata: { httpStatusCode: 403 },
+			cause: { code: "ECONNRESET" },
+		},
+	])("does not retry a permanent HTTP status despite %j", async (failure) => {
+		const backend = store({ uploadError: () => failure });
+		await expect(persist(backend)).rejects.toEqual(failure);
+		expect(
+			backend.commands.filter((command) => command instanceof PutObjectCommand),
+		).toHaveLength(1);
+	});
 	it("never retries our own cancellation even when storage reports a transient abort", async () => {
 		const controller = new AbortController();
 		let attempts = 0;
