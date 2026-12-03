@@ -263,9 +263,26 @@ def _encode_uncut_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlo
         proc.wait(timeout=5)
 
 
+def _download_ready(origin: lib_origin.Origin, *, verify_hash: bool = True) -> bool:
+    dest = origin.cache / "download.mp4"
+    side = lib_origin.sidecar_path(dest)
+    if dest.is_symlink() or side.is_symlink() or not dest.is_file() or not side.is_file():
+        return False
+    try:
+        record = json.loads(side.read_text())
+        size = dest.stat().st_size
+        return (isinstance(record, dict) and size >= 8
+                and record.get("namespace") == origin.namespace
+                and record.get("size") == size
+                and _sha64(record.get("sha256", ""))
+                and (not verify_hash or record["sha256"] == lib_origin.sha256_file(dest)))
+    except (OSError, ValueError):
+        return False
+
+
 def remux_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlot, current: Callable[[], bool] | None = None) -> None:
     dest = origin.cache / "download.mp4"
-    if dest.is_file() and dest.stat().st_size > 0:
+    if _download_ready(origin):
         return
     ident = f"{os.getpid()}-{threading.get_ident()}"
     movie_ts = _uncut_download_timescale(origin)
@@ -313,10 +330,12 @@ def remux_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlot, curre
                 raise RuntimeError("download remux failed")
         if not tmp_out.is_file() or tmp_out.stat().st_size < 8:
             raise RuntimeError("download remux failed")
+        record = {"namespace": origin.namespace, "size": tmp_out.stat().st_size, "sha256": lib_origin.sha256_file(tmp_out)}
         _yield_to_playback(origin, slot, current)
         os.chmod(tmp_out, 0o600)
         os.replace(tmp_out, dest)
         private(dest)
+        atomic_write(lib_origin.sidecar_path(dest), json.dumps(record, sort_keys=True).encode(), sync=False)
     finally:
         for path in (tmp_in, tmp_out):
             if path.exists():
@@ -801,7 +820,7 @@ class OriginApp:
                     return self._text(499, b"superseded")
                 lib_origin.bind_encode_slot(None)
             try:
-                origin = self._origin_for(video_id, source_id, ranges)
+                origin = self._origin_for(video_id, source_id, ranges, revision_id=revision_id if _namespace(self.cache, revision_id) else None)
                 _write_namespace(self.cache, revision_id, origin.rev)
                 self._persist_ranges(revision_id, ranges)
                 init = origin.ensure_init()
@@ -855,7 +874,7 @@ class OriginApp:
             "seg0DecodedFrames": decoded,
             "seg0Sha256": hashlib.sha256(seg0).hexdigest(),
             "segmentCount": len(origin.segments),
-            "segmentPlanVersion": lib_origin.SEGMENT_PLAN_VERSION,
+            "segmentPlanVersion": origin.segment_plan_version,
             "thumbnailSha256": "pending",
         })
         finally:
@@ -923,9 +942,8 @@ class OriginApp:
         finally:
             if hold is not None:
                 hold.finish()
-        path = origin.cache / "download.mp4" if origin is not None else None
         with self._download_lock:
-            ready = path is not None and path.is_file() and path.stat().st_size > 0
+            ready = origin is not None and _download_ready(origin)
             job = self._downloads.get(revision_id)
             if ready and (job is None or job.thread is None or not job.thread.is_alive()):
                 self._downloads.pop(revision_id, None)
@@ -1086,6 +1104,8 @@ class OriginApp:
         )
         if origin.rev != _namespace(self.cache, rev.revision_id):
             raise lib_origin.CacheIntegrityError("intent mismatch")
+        if not _download_ready(origin, verify_hash=False):
+            return None
         return origin.cache / "download.mp4"
 
     def drain_downloads(self, timeout: float = 30) -> None:
@@ -1317,10 +1337,9 @@ with http.open(request, timeout=15) as response:
             print("origin-source-timing " + json.dumps({"videoId": video_id, "ms": round((source_ready - started) * 1000, 3)}), flush=True)
         expected_rev = _namespace(self.cache, revision_id) if revision_id is not None else None
         base_key = f"{source_sha}:{lib_origin.canonical_spec(ranges).hex()}"
-        versions = (lib_origin.SEGMENT_PLAN_VERSION, 2) if expected_rev is not None else (lib_origin.SEGMENT_PLAN_VERSION,)
+        keys = (f"{base_key}:{expected_rev}", f"{base_key}:new") if expected_rev is not None else (f"{base_key}:new",)
         with self._lock:
-            for version in versions:
-                key = f"{base_key}:{version}"
+            for key in keys:
                 found = self._origins.get(key)
                 if found is not None and (expected_rev is None or found[0].rev == expected_rev):
                     origin, _seen = found
@@ -1331,15 +1350,14 @@ with http.open(request, timeout=15) as response:
         now = time.monotonic()
         with self._lock:
             self._evict_origins(now)
-            for version in versions:
-                key = f"{base_key}:{version}"
+            for key in keys:
                 found = self._origins.get(key)
                 if found is not None and (expected_rev is None or found[0].rev == expected_rev):
                     origin, _seen = found
                     self._origins[key] = (origin, now)
                     return origin
             origin = lib_origin.Origin(mezz, audio, self.cache, ranges, source_sha, expected_rev=expected_rev)
-            key = f"{base_key}:{origin.segment_plan_version}"
+            key = f"{base_key}:{expected_rev or 'new'}"
             self._origins[key] = (origin, now)
             self._evict_origins(now)
             return origin

@@ -77,6 +77,7 @@ class Profile:
     width: int
     height: int
     encoder_thread_count: str | None = None
+    crf: str = "23"
 
 
 def encoder_threads() -> str:
@@ -84,10 +85,10 @@ def encoder_threads() -> str:
     return str(limits.origin_cpus())
 
 
-def jit_options(threads: str | None = None) -> dict[str, str]:
+def jit_options(threads: str | None = None, crf: str = "23") -> dict[str, str]:
     return {
         "bf": "0",
-        "crf": "18",
+        "crf": crf,
         "forced-idr": "1",
         "g": "300",
         "level": "4.1",
@@ -100,7 +101,7 @@ def jit_options(threads: str | None = None) -> dict[str, str]:
 
 def jit_args(profile: Profile) -> list[str]:
     return [
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", profile.crf,
         "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
         "-bf", "0", "-g", "300", "-forced-idr", "1", "-threads", profile.encoder_thread_count or encoder_threads(),
         "-x264-params", JIT_X264,
@@ -955,7 +956,7 @@ def _encode_pyav(frames_yuv, dest: Path, profile: Profile) -> None:
         stream.height = profile.height
         stream.pix_fmt = "yuv420p"
         stream.time_base = Fraction(1, profile.timescale)
-        stream.options = jit_options(profile.encoder_thread_count)
+        stream.options = jit_options(profile.encoder_thread_count, profile.crf)
         for index, frame in enumerate(frames_yuv):
             _raise_if_encode_cancelled()
             frame.pts = index * (profile.timescale // 30)
@@ -1077,10 +1078,11 @@ class Origin:
         self.audio_index, _audio_prep = lib_audio.load_audio_index(self.audio_source)
         self.audio_sha256 = self.audio_index.source_sha256
         self.ranges = ranges
-        # ponytail: also recognize v2's historical four-thread identity; never relabel.
-        choices = ((SEGMENT_PLAN_VERSION, None), (2, None), (2, "4")) if expected_rev is not None else ((SEGMENT_PLAN_VERSION, None),)
-        for version, threads in choices:
-            self.profile = Profile(self.profile.timescale, self.profile.width, self.profile.height, threads)
+        choices: list[tuple[int, str | None, str]] = [(SEGMENT_PLAN_VERSION, None, "23")]
+        if expected_rev is not None:
+            choices.extend((version, threads, "18") for version in (SEGMENT_PLAN_VERSION, 2) for threads in (None, "4"))
+        for version, threads, crf in choices:
+            self.profile = Profile(self.profile.timescale, self.profile.width, self.profile.height, threads, crf)
             self.segment_plan_version = version
             self.encoder_hash = encoder_config_hash(self.profile, version)
             self.rev = revision_content_hash(ranges, self.source_sha256, self.encoder_hash, version)

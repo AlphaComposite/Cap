@@ -318,7 +318,9 @@ class DownloadTests(unittest.TestCase):
         self._prepare_source(f"owner/{VIDEO}/source/original.mp4")
         self._prepare_revision()
         payload = bytes(range(256)) * 16
-        (self._namespace() / "download.mp4").write_bytes(payload)
+        dest = self._namespace() / "download.mp4"
+        dest.write_bytes(payload)
+        lib_origin.sidecar_path(dest).write_text(json.dumps({"namespace": "/".join(dest.relative_to(self.cache / "ns").parts[:-1]), "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}))
         token = grant_mod.mint(GRANT, claims(artifact="download"))
         path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
         cases = [
@@ -352,6 +354,7 @@ class DownloadTests(unittest.TestCase):
         pattern = bytes(range(256)) * 64
         payload = (pattern * ((size // len(pattern)) + 1))[:size]
         dest.write_bytes(payload)
+        lib_origin.sidecar_path(dest).write_text(json.dumps({"namespace": "/".join(dest.relative_to(self.cache / "ns").parts[:-1]), "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}))
         token = grant_mod.mint(GRANT, claims(artifact="download"))
         playback = grant_mod.mint(GRANT, claims())
         path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"

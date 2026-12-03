@@ -23,7 +23,7 @@ export const REFUSED_ENCODER_NAMESPACE = "eb3f663d";
 export const ENCODER_PROFILE: RevisionEncoderProfile = {
 	name: "a1-vfr",
 	preset: "veryfast",
-	crf: 18,
+	crf: 23,
 	bf: 0,
 	gopSeconds: 1,
 	fpsMode: "passthrough",
