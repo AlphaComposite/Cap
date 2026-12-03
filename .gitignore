@@ -83,9 +83,6 @@ analysis/plans/
 .ralphy
 tmp/
 
-# Beads / Dolt files (added by bd init)
+# Local databases
 .dolt/
 *.db
-.beads-credential-key
-.beads/proxieddb/
-*.gate.lock*

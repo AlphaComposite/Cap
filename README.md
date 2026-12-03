@@ -233,8 +233,8 @@ Current version **1.0.9**. Download and install instructions are in
 - **Proof on real recordings.** Features are accepted after browser runs on real
   long meetings, not only unit tests. Each fix ships with a regression test that
   fails without it.
-- **Tracked decisions.** Plans, decisions and evidence are recorded in Beads,
-  stored in the repository.
+- **Tracked decisions.** Plans, decisions and evidence are recorded as Verk
+  contracts with their verified proof.
 
 See [RELEASE_NOTES.md](RELEASE_NOTES.md) for deployment prerequisites and known
 limits, and [DOWNSTREAM_MAINTENANCE.md](DOWNSTREAM_MAINTENANCE.md) for branch
