@@ -201,12 +201,7 @@ describe("edited-download actual HttpApi handler", () => {
 		expect([401, 403]).toContain((await GET(request())).status);
 		expect(state.calls).toBe(0);
 	});
-	it.each([
-		"policy",
-		"revoked",
-		"superseded",
-		"missing-receipt",
-	])(
+	it.each(["policy", "revoked", "superseded", "missing-receipt"])(
 		"denies %s without any original fallback or storage read",
 		async (scenario) => {
 			if (scenario === "policy") state.viewable = false;
