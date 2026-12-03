@@ -185,9 +185,23 @@ describe("edited-download actual HttpApi handler", () => {
 		expect(rejected.status).toBe(416);
 		expect(rejected.headers.get("cache-control")).toBe("private, no-store");
 	});
+	it.each([false, true])(
+		"streams to a viewer who can see the video (signed in: %s)",
+		async (signedIn) => {
+			state.user = signedIn;
+			state.permitted = false; // not a member of any sharing org or space
+			const response = await GET(request());
+			expect(response.status).toBe(200);
+			expect(await response.text()).toBe("edited-bytes");
+		},
+	);
+	it("denies an anonymous viewer the video's policy hides", async () => {
+		state.user = false;
+		state.viewable = false;
+		expect([401, 403]).toContain((await GET(request())).status);
+		expect(state.calls).toBe(0);
+	});
 	it.each([
-		"anonymous",
-		"permission",
 		"policy",
 		"revoked",
 		"superseded",
@@ -195,8 +209,6 @@ describe("edited-download actual HttpApi handler", () => {
 	])(
 		"denies %s without any original fallback or storage read",
 		async (scenario) => {
-			if (scenario === "anonymous") state.user = false;
-			if (scenario === "permission") state.permitted = false;
 			if (scenario === "policy") state.viewable = false;
 			if (scenario === "revoked") state.epoch = 4;
 			if (scenario === "superseded") state.current = false;
