@@ -355,13 +355,13 @@ class DownloadTests(unittest.TestCase):
         payload = (pattern * ((size // len(pattern)) + 1))[:size]
         dest.write_bytes(payload)
         lib_origin.sidecar_path(dest).write_text(json.dumps({"namespace": "/".join(dest.relative_to(self.cache / "ns").parts[:-1]), "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}))
-        self.assertEqual(self._post_download()[0], 200)
         token = grant_mod.mint(GRANT, claims(artifact="download"))
         playback = grant_mod.mint(GRANT, claims())
         path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
         refused = self._req(f"/media/{VIDEO}/r/{REV}/download.mp4?t={playback}")
         self.assertEqual(refused[0], 403, refused[2])
         self.assertEqual(refused[2], b"forbidden")
+        self.assertEqual(self._req(path, method="HEAD")[0], 200)
         opens: list[str] = []
         reads: list[int] = []
         real_open = Path.open
