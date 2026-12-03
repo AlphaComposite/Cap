@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { addAbortSignal, Readable } from "node:stream";
+import { addAbortSignal, type Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	AbortMultipartUploadCommand,
 	CompleteMultipartUploadCommand,
@@ -29,9 +30,62 @@ export type DownloadIdentity = Pick<
 	"ownerId" | "videoId" | "revisionId" | "generation" | "sourceId"
 >;
 export const DOWNLOAD_TRANSFER_MS = 10 * 60 * 1000;
+export const DOWNLOAD_TRANSFER_MAX_MS = 2 * 60 * 60 * 1000;
 const PART_BYTES = 8 * 1024 * 1024;
 const SHA = /^[a-f0-9]{64}$/;
 const NAMESPACE = /^[a-f0-9]{64}(\/[a-f0-9]{64}){3}$/;
+
+export function downloadTransferMs(durationSeconds: unknown): number {
+	return typeof durationSeconds === "number" && Number.isFinite(durationSeconds)
+		? Math.ceil(
+				Math.min(
+					DOWNLOAD_TRANSFER_MAX_MS,
+					Math.max(DOWNLOAD_TRANSFER_MS, durationSeconds * 2000),
+				),
+			)
+		: DOWNLOAD_TRANSFER_MS;
+}
+
+function transientDownloadError(error: unknown, depth = 0): boolean {
+	if (!error || typeof error !== "object") return false;
+	const failure = error as {
+		name?: string;
+		code?: string;
+		$metadata?: { httpStatusCode?: number };
+		cause?: unknown;
+	};
+	const status = failure.$metadata?.httpStatusCode;
+	return (
+		(status !== undefined && status >= 500 && status <= 599) ||
+		[
+			"ServiceUnavailable",
+			"InternalError",
+			"AbortError",
+			"TimeoutError",
+			"RequestTimeout",
+		].includes(failure.name ?? "") ||
+		["ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EPIPE"].includes(
+			failure.code ?? "",
+		) ||
+		(depth < 2 && transientDownloadError(failure.cause, depth + 1))
+	);
+}
+
+async function retryDownloadUpload<T>(
+	operation: () => Promise<T>,
+	signal: AbortSignal,
+): Promise<T> {
+	for (let attempt = 0; ; attempt++) {
+		signal.throwIfAborted();
+		try {
+			return await operation();
+		} catch (error) {
+			signal.throwIfAborted();
+			if (attempt >= 3 || !transientDownloadError(error)) throw error;
+			await delay(500 * 2 ** attempt, undefined, { signal });
+		}
+	}
+}
 
 export function verifiedDownloadReceipt(
 	value: unknown,
@@ -142,27 +196,29 @@ export async function persistRevisionDownload(input: {
 			ended = true;
 		};
 		let uploadId: string | undefined;
-		let uploadStream: Readable | undefined;
 		let versionId: string | undefined;
 		const parts: { ETag: string; PartNumber: number }[] = [];
 		const options = { abortSignal: input.signal };
 		try {
 			if (size <= PART_BYTES) {
-				uploadStream = addAbortSignal(
+				const buffered: Uint8Array[] = [];
+				for await (const value of chunks()) buffered.push(value);
+				const bytes = Buffer.concat(buffered, count);
+				const uploaded = await retryDownloadUpload(
+					() =>
+						client.send(
+							new PutObjectCommand({
+								Bucket: bucket,
+								Key: key,
+								Body: bytes,
+								ContentLength: size,
+								ContentType: input.artifactName
+									? "application/octet-stream"
+									: "video/mp4",
+							}),
+							options,
+						),
 					input.signal,
-					Readable.from(chunks(), { objectMode: false, highWaterMark: 65536 }),
-				);
-				const uploaded = await client.send(
-					new PutObjectCommand({
-						Bucket: bucket,
-						Key: key,
-						Body: uploadStream,
-						ContentLength: size,
-						ContentType: input.artifactName
-							? "application/octet-stream"
-							: "video/mp4",
-					}),
-					options,
 				);
 				if (!ended) throw new Error("DownloadUploadIncomplete");
 				versionId = uploaded.VersionId;
@@ -193,16 +249,20 @@ export async function persistRevisionDownload(input: {
 						offset += copied;
 						if (used === part.length && uploadId) {
 							const PartNumber = parts.length + 1;
-							const uploaded = await client.send(
-								new UploadPartCommand({
-									Bucket: bucket,
-									Key: key,
-									UploadId: uploadId,
-									PartNumber,
-									Body: part,
-									ContentLength: used,
-								}),
-								options,
+							const uploaded = await retryDownloadUpload(
+								() =>
+									client.send(
+										new UploadPartCommand({
+											Bucket: bucket,
+											Key: key,
+											UploadId: uploadId,
+											PartNumber,
+											Body: part,
+											ContentLength: used,
+										}),
+										options,
+									),
+								input.signal,
 							);
 							if (!uploaded.ETag) throw new Error("DownloadPartReceiptMissing");
 							parts.push({ ETag: uploaded.ETag, PartNumber });
@@ -229,7 +289,6 @@ export async function persistRevisionDownload(input: {
 				uploadId = undefined;
 			}
 		} finally {
-			uploadStream?.destroy();
 			input.signal.removeEventListener("abort", cancelOrigin);
 			await reader.cancel().catch(() => {});
 			reader.releaseLock();

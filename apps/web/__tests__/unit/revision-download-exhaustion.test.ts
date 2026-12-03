@@ -43,6 +43,7 @@ type Artifact = {
 	current: boolean;
 	durabilityStarted?: boolean;
 	receipt?: DownloadReceipt;
+	durationSeconds?: number;
 };
 
 type Job = {
@@ -193,15 +194,18 @@ function workerDb(artifacts: Artifact[], jobs: Job[], inserted: string[]) {
 		const { sql, params } = queryText(state.where);
 		if (name === "edit_revision") {
 			const artifact = artifacts.find((row) => params.includes(row.revisionId));
-			return artifact?.receipt
+			return artifact
 				? [
 						{
-							ownerId: artifact.receipt.ownerId,
+							ownerId: artifact.receipt?.ownerId,
 							videoId: artifact.videoId,
 							revisionId: artifact.revisionId,
-							generation: artifact.receipt.generation,
-							sourceId: artifact.receipt.sourceId,
-							metadataSnapshot: { downloadArtifact: artifact.receipt },
+							generation: artifact.receipt?.generation,
+							sourceId: artifact.receipt?.sourceId,
+							metadataSnapshot: {
+								downloadArtifact: artifact.receipt,
+								durationSeconds: artifact.durationSeconds,
+							},
 						},
 					]
 				: [];
@@ -364,6 +368,43 @@ type QueryState = {
 describe("revision download exhaustion", () => {
 	beforeEach(() => {
 		vi.spyOn(console, "error").mockImplementation(() => {});
+	});
+
+	it("keeps the duration-scaled lease beyond the worker transfer timeout", async () => {
+		const artifact: Artifact = {
+			revisionId: "rev-budget",
+			videoId: "vid-budget",
+			state: "PENDING",
+			attempts: 0,
+			heartbeatAt: null,
+			current: true,
+			durationSeconds: 1800,
+		};
+		const jobs: Job[] = [];
+		const database = workerDb([artifact], jobs, []);
+		const timeout = vi.spyOn(AbortSignal, "timeout");
+		let leaseUntilMs: unknown;
+		const requestDownload = vi.fn(async () => {
+			leaseUntilMs = jobs[0]?.payload.leaseUntilMs;
+			return { status: 202 };
+		});
+		try {
+			await sweepRevisionDownloads(database, {
+				now: new Date(1_000_000),
+				limit: 1,
+				origin: {
+					prepareRevision: vi.fn(),
+					selectFrames: vi.fn(),
+					fetchArtifact: vi.fn(),
+					requestDownload,
+				},
+			});
+			expect(requestDownload).toHaveBeenCalledOnce();
+			expect(leaseUntilMs).toBe(1_000_000 + 3_600_000 + 120_000);
+			expect(timeout).toHaveBeenCalledWith(3_600_000);
+		} finally {
+			timeout.mockRestore();
+		}
 	});
 
 	it.each(["PENDING", "READY"] as const)(

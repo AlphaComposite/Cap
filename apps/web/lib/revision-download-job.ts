@@ -9,8 +9,8 @@ import {
 import type { Video } from "@cap/web-domain";
 import { and, asc, eq, gt, isNull, lt, lte, or, sql } from "drizzle-orm";
 import {
-	DOWNLOAD_TRANSFER_MS,
 	type DownloadReceipt,
+	downloadTransferMs,
 	hlsSnapshot,
 	persistRevisionDownload,
 	persistRevisionHls,
@@ -26,7 +26,7 @@ export const DOWNLOAD_MAX_FAILURES = 8;
 export const DOWNLOAD_MAX_POLLS = 240;
 export const DOWNLOAD_MAX_FAILED_CYCLES = 3;
 export const DOWNLOAD_FAILED_COOLDOWN_MS = 30 * 60 * 1000;
-const DOWNLOAD_LEASE_MS = DOWNLOAD_TRANSFER_MS + 120_000;
+
 const DOWNLOAD_POLL_MS = 5_000;
 const DOWNLOAD_BACKOFF_MS = [
 	2_000, 5_000, 15_000, 30_000, 60_000, 120_000, 300_000,
@@ -290,7 +290,14 @@ async function claimDueDownload(
 		const due = rows[0];
 		if (!due || !isDownloadPayload(due.payload)) return null;
 		const leaseToken = crypto.randomUUID().replace(/-/g, "");
-		const leaseUntilMs = nowMs + DOWNLOAD_LEASE_MS;
+		const [revision] = await tx
+			.select({ metadataSnapshot: editRevision.metadataSnapshot })
+			.from(editRevision)
+			.where(eq(editRevision.revisionId, due.payload.revisionId));
+		const leaseUntilMs =
+			nowMs +
+			downloadTransferMs(revision?.metadataSnapshot?.durationSeconds) +
+			120_000;
 		await tx
 			.update(revisionOutbox)
 			.set({
@@ -330,10 +337,6 @@ async function finishDownload(
 	let status = 500;
 	let busy = false;
 	let receipt: DownloadReceipt | undefined;
-	const signal = AbortSignal.any([
-		AbortSignal.timeout(DOWNLOAD_TRANSFER_MS),
-		...(origin.signal ? [origin.signal] : []),
-	]);
 	try {
 		const [revision] = await database
 			.select({
@@ -347,6 +350,12 @@ async function finishDownload(
 			.from(editRevision)
 			.innerJoin(videos, eq(videos.id, editRevision.videoId))
 			.where(eq(editRevision.revisionId, claimed.payload.revisionId));
+		const signal = AbortSignal.any([
+			AbortSignal.timeout(
+				downloadTransferMs(revision?.metadataSnapshot?.durationSeconds),
+			),
+			...(origin.signal ? [origin.signal] : []),
+		]);
 		const stored = (
 			revision?.metadataSnapshot as { downloadArtifact?: unknown } | null
 		)?.downloadArtifact;
