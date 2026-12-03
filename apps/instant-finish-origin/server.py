@@ -1258,7 +1258,7 @@ class OriginApp:
             return read_verified_side(self.service_secret, self.cache, rev.revision_id, "thumbnail.jpg"), "image/jpeg"
         if kind == "download.mp4":
             path = origin.cache / "download.mp4"
-            if not path.is_file():
+            if not _download_ready(origin):
                 raise FileNotFoundError("revision mp4 is not required before finish")
             return path.read_bytes(), "video/mp4"
         raise FileNotFoundError(kind)

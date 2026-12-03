@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -148,10 +149,15 @@ class DownloadReuseTests(unittest.TestCase):
         self.origin.rev = "content-revision"
         server._write_namespace(app.cache, row.revision_id, self.origin.rev)
         self.dest.write_bytes(b"partial-output")
+        match = re.match(server.MEDIA_RE, f"/media/{row.video_id}/r/{row.revision_id}/download.mp4")
+        assert match is not None
         with patch.object(app, "_origin_for", return_value=self.origin):
             self.assertIsNone(app._download_media_path({"revision": row}))
+            with self.assertRaises(FileNotFoundError):
+                app._artifact({"revision": row}, "download.mp4", match, "")
             self.build()
             self.assertEqual(app._download_media_path({"revision": row}), self.dest)
+            self.assertEqual(app._artifact({"revision": row}, "download.mp4", match, "")[0], self.dest.read_bytes())
             self.dest.write_bytes(b"modified-output")
             self.assertIsNone(app._download_media_path({"revision": row}))
 
