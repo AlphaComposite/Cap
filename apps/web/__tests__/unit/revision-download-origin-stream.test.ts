@@ -57,7 +57,7 @@ describe("finalized origin download stream transport", () => {
 		expect(url).toBe(
 			"http://origin.test/internal/revisions/revision1234/download",
 		);
-		expect(deadline).toHaveBeenCalledWith(45 * 60 * 1000);
+		expect(deadline).not.toHaveBeenCalled();
 		expect(options.signal.aborted).toBe(false);
 		controller.abort("caller-cancelled");
 		expect(options.signal.aborted).toBe(true);
@@ -71,5 +71,51 @@ describe("finalized origin download stream transport", () => {
 		).toBe(true);
 		expect(response.headers.get("x-cap-revision-id")).toBe("revision1234");
 		expect(await new Response(response.body).text()).toBe("edited");
+	});
+	it.each([60 * 60 * 1000, 2 * 60 * 60 * 1000])(
+		"keeps the download stream alive until the job budget of %i ms expires",
+		async (budget) => {
+			vi.useFakeTimers();
+			try {
+				vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+					const controller = new AbortController();
+					setTimeout(() => controller.abort(new Error("budget expired")), ms);
+					return controller.signal;
+				});
+				process.env.REVISION_ORIGIN_SERVICE_SECRET =
+					"service-token-service-token-svc01";
+				process.env.CAP_INSTANT_FINISH_ORIGIN_INTERNAL_URL =
+					"http://origin.test";
+				transport.fetch.mockResolvedValue(new Response("edited"));
+				const signal = AbortSignal.timeout(budget);
+				const client = httpOriginClient();
+				if (!client.streamDownload) throw new Error("Missing stream transport");
+				await client.streamDownload({ revisionId: "revision1234", signal });
+				const options = transport.fetch.mock.calls[0]?.[1];
+				if (!options) throw new Error("Missing transport call");
+				await vi.advanceTimersByTimeAsync(budget - 1);
+				expect(options.signal.aborted).toBe(false);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(options.signal.aborted).toBe(true);
+				expect(options.signal.reason).toBe(signal.reason);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+	it("retains the 45-minute cap on other origin calls", async () => {
+		process.env.REVISION_ORIGIN_SERVICE_SECRET =
+			"service-token-service-token-svc01";
+		process.env.CAP_INSTANT_FINISH_ORIGIN_INTERNAL_URL = "http://origin.test";
+		transport.fetch.mockResolvedValue(new Response("ready"));
+		const deadline = vi.spyOn(AbortSignal, "timeout");
+		const client = httpOriginClient();
+		if (!client.requestDownload) throw new Error("Missing request transport");
+		await client.requestDownload({
+			videoId: "video1234",
+			revisionId: "revision1234",
+			signal: new AbortController().signal,
+		});
+		expect(deadline).toHaveBeenCalledWith(45 * 60 * 1000);
 	});
 });
