@@ -8,6 +8,7 @@ import math
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import grant as grant_mod
@@ -263,35 +265,60 @@ def _encode_uncut_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlo
         proc.wait(timeout=5)
 
 
-def _download_identity(path: Path, digest: str) -> tuple:
-    stat = path.stat()
-    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, digest)
+def _download_identity(info: os.stat_result, digest: str) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, digest)
 
 
 def _download_ready(origin: lib_origin.Origin, *, verify_hash: bool = True) -> bool:
+    body = _open_download(origin, verify_hash=verify_hash)
+    if body is None:
+        return False
+    body.close()
+    return True
+
+
+def _open_download(origin: lib_origin.Origin, *, verify_hash: bool = False) -> StreamedBody | None:
     dest = origin.cache / "download.mp4"
     side = lib_origin.sidecar_path(dest)
-    if dest.is_symlink() or side.is_symlink() or not dest.is_file() or not side.is_file():
-        return False
+    stream = None
     try:
+        if side.is_symlink() or not side.is_file():
+            return None
+        fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return None
         record = json.loads(side.read_text())
-        size = dest.stat().st_size
+        size = info.st_size
         valid = (isinstance(record, dict) and size >= 8
                 and record.get("namespace") == origin.namespace
                 and record.get("size") == size
                 and _sha64(record.get("sha256", "")))
         if not valid:
-            return False
-        identity = _download_identity(dest, record["sha256"])
+            return None
+        identity = _download_identity(info, record["sha256"])
         verified = getattr(origin, "_verified_download_identity", None)
         if not verify_hash and verified is not None:
-            return identity == verified
-        if record["sha256"] != lib_origin.sha256_file(dest) or identity != _download_identity(dest, record["sha256"]):
-            return False
-        setattr(origin, "_verified_download_identity", identity)
-        return True
+            if identity != verified:
+                return None
+        else:
+            if (record["sha256"] != hashlib.file_digest(stream, "sha256").hexdigest()
+                    or identity != _download_identity(os.fstat(stream.fileno()), record["sha256"])):
+                return None
+            setattr(origin, "_verified_download_identity", identity)
+        body = StreamedBody(dest, stream, identity)
+        stream = None
+        return body
     except (OSError, ValueError):
-        return False
+        return None
+    finally:
+        if stream is not None:
+            stream.close()
 
 
 def remux_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlot, current: Callable[[], bool] | None = None) -> None:
@@ -909,17 +936,19 @@ class OriginApp:
             return self._text(404, b"not found")
         if not self._download_current(row.video_id, revision_id):
             return self._text(409, b"superseded")
+        body = None
+        transferred = False
         try:
-            path = self._download_media_path({"revision": row})
-            if path is None or not path.is_file() or path.stat().st_size <= 0:
+            body = self._open_download_media({"revision": row})
+            if body is None:
                 return self._text(404, b"not found")
-            namespace = path.relative_to(self.cache / "ns").parts[:-1]
+            namespace = body.path.relative_to(self.cache / "ns").parts[:-1]
             if (len(namespace) != 4 or not all(_sha64(part) for part in namespace)
                     or namespace[2] != _namespace(self.cache, revision_id)):
                 return self._text(500, b"unavailable")
             if not self._download_current(row.video_id, revision_id):
                 return self._text(409, b"superseded")
-            return 200, StreamedBody(path, 0, path.stat().st_size), "video/mp4", {
+            extra = {
                 "Cache-Control": NO_STORE,
                 "X-Cap-Video-Id": row.video_id,
                 "X-Cap-Revision-Id": revision_id,
@@ -927,9 +956,14 @@ class OriginApp:
                 "X-Cap-Generation": str(row.generation),
                 "X-Cap-Namespace": "/".join(namespace),
             }
+            transferred = True
+            return 200, body, "video/mp4", extra
         except Exception as exc:
             _log_failed("revision-download", exc, video=row.video_id, rev=revision_id)
             return self._text(500, b"unavailable")
+        finally:
+            if body is not None and not transferred:
+                body.close()
 
     def _request_download(self, revision_id: str, *, automatic: bool = False) -> tuple[int, bytes, str, dict[str, str]]:
         row = self.store.revision(revision_id)
@@ -1060,49 +1094,55 @@ class OriginApp:
         video_id: str,
         revision_id: str,
         headers,
-    ) -> tuple[int, bytes, str, dict[str, str]]:
+    ) -> tuple[int, bytes | StreamedBody, str, dict[str, str]]:
+        body = None
+        transferred = False
         try:
-            path = self._download_media_path(snap)
+            body = self._open_download_media(snap)
+            if body is None:
+                return self._json(202, {"status": "unavailable"})
+            if self.before_send is not None:
+                self.before_send(snap)
+            again = self._recheck(video_id, revision_id)
+            if again is None or (
+                again["current_revision_id"] != snap["current_revision_id"]
+                or again["current_generation"] != snap["generation"]
+                or int(again["publication_epoch"]) != snap["publication_epoch"]
+                or int(again["policy_epoch"]) != snap["policy_epoch"]
+                or again["revision_state"] not in {"CURRENT", "READY"}
+                or int(again["revision_generation"]) != snap["generation"]
+            ):
+                return self._text(410, b"gone")
+            extra = {
+                "Accept-Ranges": "bytes",
+                "Cache-Control": NO_STORE,
+                "Referrer-Policy": REFERRER,
+            }
+            size = body.length
+            range_header = next(
+                (value for key, value in headers.items() if key.lower() == "range"),
+                None,
+            )
+            status = 200
+            if range_header:
+                parsed_range = parse_byte_range(range_header, size)
+                if parsed_range is None:
+                    return self._text(416, b"range")
+                start, end = parsed_range
+                extra["Content-Range"] = f"bytes {start}-{end}/{size}"
+                body.start = start
+                body.length = end - start + 1
+                status = 206
+            transferred = True
+            return status, body, "video/mp4", extra
         except Exception as exc:
             _log_failed("media", exc, video=video_id, rev=revision_id, kind="download.mp4")
             return self._text(500, b"unavailable")
-        if path is None or not path.is_file() or path.stat().st_size <= 0:
-            return self._json(202, {"status": "unavailable"})
-        if self.before_send is not None:
-            self.before_send(snap)
-        again = self._recheck(video_id, revision_id)
-        if again is None or (
-            again["current_revision_id"] != snap["current_revision_id"]
-            or again["current_generation"] != snap["generation"]
-            or int(again["publication_epoch"]) != snap["publication_epoch"]
-            or int(again["policy_epoch"]) != snap["policy_epoch"]
-            or again["revision_state"] not in {"CURRENT", "READY"}
-            or int(again["revision_generation"]) != snap["generation"]
-        ):
-            return self._text(410, b"gone")
-        extra = {
-            "Accept-Ranges": "bytes",
-            "Cache-Control": NO_STORE,
-            "Referrer-Policy": REFERRER,
-        }
-        try:
-            size = path.stat().st_size
-        except OSError:
-            return self._text(500, b"unavailable")
-        range_header = next(
-            (value for key, value in headers.items() if key.lower() == "range"),
-            None,
-        )
-        if range_header:
-            parsed_range = parse_byte_range(range_header, size)
-            if parsed_range is None:
-                return self._text(416, b"range")
-            start, end = parsed_range
-            extra["Content-Range"] = f"bytes {start}-{end}/{size}"
-            return 206, StreamedBody(path, start, end - start + 1), "video/mp4", extra
-        return 200, StreamedBody(path, 0, size), "video/mp4", extra
+        finally:
+            if body is not None and not transferred:
+                body.close()
 
-    def _download_media_path(self, snap: dict) -> Path | None:
+    def _open_download_media(self, snap: dict) -> StreamedBody | None:
         rev = snap["revision"]
         ranges_path = self.cache / "revisions" / rev.revision_id / "ranges.json"
         if not ranges_path.is_file():
@@ -1118,9 +1158,7 @@ class OriginApp:
         )
         if origin.rev != _namespace(self.cache, rev.revision_id):
             raise lib_origin.CacheIntegrityError("intent mismatch")
-        if not _download_ready(origin, verify_hash=False):
-            return None
-        return origin.cache / "download.mp4"
+        return _open_download(origin)
 
     def drain_downloads(self, timeout: float = 30) -> None:
         with self._download_lock:
@@ -1128,7 +1166,7 @@ class OriginApp:
         for thread in threads:
             thread.join(timeout)
 
-    def _media(self, method: str, match: re.Match, query: dict, headers) -> tuple[int, bytes, str, dict[str, str]]:
+    def _media(self, method: str, match: re.Match, query: dict, headers) -> tuple[int, bytes | StreamedBody, str, dict[str, str]]:
         video_id = match.group("video")
         revision_id = match.group("rev")
         token = (query.get("t") or [""])[0]
@@ -1271,10 +1309,10 @@ class OriginApp:
         if kind == "thumbnail.jpg":
             return read_verified_side(self.service_secret, self.cache, rev.revision_id, "thumbnail.jpg"), "image/jpeg"
         if kind == "download.mp4":
-            path = origin.cache / "download.mp4"
-            if not _download_ready(origin, verify_hash=False):
+            body = _open_download(origin)
+            if body is None:
                 raise FileNotFoundError("revision mp4 is not required before finish")
-            return path.read_bytes(), "video/mp4"
+            return b"".join(body), "video/mp4"
         raise FileNotFoundError(kind)
 
     def _durable_artifact(self, snap: dict, kind: str) -> tuple[bytes, str, str] | None:
@@ -1854,16 +1892,24 @@ DOWNLOAD_CHUNK_BYTES = 256 * 1024
 
 
 class StreamedBody:
-    def __init__(self, path: Path, start: int, length: int, chunk_size: int = DOWNLOAD_CHUNK_BYTES) -> None:
+    def __init__(self, path: Path, stream: BinaryIO, identity: tuple, chunk_size: int = DOWNLOAD_CHUNK_BYTES) -> None:
         self.path = path
-        self.start = start
-        self.length = length
+        self.stream = stream
+        self.identity = identity
+        self.start = 0
+        self.length = identity[2]
         self.chunk_size = chunk_size
+
+    def close(self) -> None:
+        self.stream.close()
 
     def __iter__(self):
         remaining = self.length
-        stream = self.path.open("rb")
+        stream = self.stream
         try:
+            # ponytail: stat identity misses same-stat mutations and concurrent writes; immutable storage if that threat matters.
+            if _download_identity(os.fstat(stream.fileno()), self.identity[-1]) != self.identity:
+                raise lib_origin.CacheIntegrityError("download changed before read")
             stream.seek(self.start)
             while remaining > 0:
                 chunk = stream.read(min(self.chunk_size, remaining))
@@ -1872,7 +1918,7 @@ class StreamedBody:
                 remaining -= len(chunk)
                 yield chunk
         finally:
-            stream.close()
+            self.close()
 
 
 def parse_byte_range(header: str, size: int) -> tuple[int, int] | None:
@@ -2340,6 +2386,9 @@ def serve(app: OriginApp, host: str, port: int) -> ThreadingHTTPServer:
                     self.wfile.write(body)
             except BrokenPipeError:
                 return
+            finally:
+                if streamed:
+                    body.close()
 
         def log_message(self, fmt: str, *args) -> None:
             return

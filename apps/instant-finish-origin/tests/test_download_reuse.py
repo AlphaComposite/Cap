@@ -173,21 +173,159 @@ class DownloadReuseTests(unittest.TestCase):
                     self.assertEqual(self.dest.stat().st_size, stat.st_size)
                     self.assertEqual(self.dest.stat().st_mtime_ns, stat.st_mtime_ns)
                     self.assertNotEqual(self.dest.stat().st_ctime_ns, stat.st_ctime_ns)
-                    self.assertIsNone(app._download_media_path(snap))
+                    self.assertIsNone(app._open_download_media(snap))
                     for headers in ({}, {"Range": "bytes=0-7"}):
                         self.assertEqual(app._serve_download(snap, row.video_id, row.revision_id, headers)[0], 202)
                     self.assertEqual(app._internal_download(row.revision_id)[0], 404)
                     with self.assertRaises(FileNotFoundError):
                         app._artifact(snap, "download.mp4", match, "")
 
+    def serving_app(self):
+        store = MemoryPublication()
+        row = RevisionRow("revisionreuse01", "videoreuse01", "intent", "sourcereuse01", 1, "CURRENT")
+        store.put_revision(row)
+        store.put_publication(PublicationRow(row.video_id, row.revision_id, 1, 2, 3, 1))
+        app = server.OriginApp(store, LocalObjectStore(self.root), self.root / "cache", b"g" * 32, b"s" * 32)
+        app._persist_ranges(row.revision_id, [])
+        self.origin.namespace = "/".join(char * 64 for char in "abcd")
+        self.origin.rev = "c" * 64
+        self.origin.cache = app.cache / "ns" / self.origin.namespace
+        self.origin.cache.mkdir(parents=True)
+        self.dest = self.origin.cache / "download.mp4"
+        self.side = lib_origin.sidecar_path(self.dest)
+        server._write_namespace(app.cache, row.revision_id, self.origin.rev)
+        self.origin_patch = patch.object(app, "_origin_for", return_value=self.origin)
+        self.origin_patch.start()
+        self.addCleanup(self.origin_patch.stop)
+        snap = {"revision": row, "current_revision_id": row.revision_id, "generation": 1,
+                "publication_epoch": 2, "policy_epoch": 3}
+        return app, row, snap
+
+    def replace_movie(self, rename):
+        time.sleep(0.05)
+        if rename:
+            replacement = self.dest.with_suffix(".replacement")
+            replacement.write_bytes(b"x" * self.dest.stat().st_size)
+            replacement.replace(self.dest)
+        else:
+            self.dest.write_bytes(b"x" * self.dest.stat().st_size)
+
+    def test_movie_changed_after_admission_is_not_served(self):
+        app, row, snap = self.serving_app()
+        for route in ("public", "range", "internal", "artifact"):
+            for rename in (False, True):
+                with self.subTest(route=route, rename=rename):
+                    self.dest.write_bytes(b"complete-remux-output")
+                    self.bind()
+                    self.assertTrue(server._download_ready(cast(lib_origin.Origin, self.origin)))
+                    expected = self.dest.read_bytes()
+                    before = len(list(Path("/proc/self/fd").iterdir()))
+                    if route == "artifact":
+                        identity = server._download_identity
+                        changed = False
+                        def mutate(*args):
+                            nonlocal changed
+                            value = identity(*args)
+                            if not changed:
+                                changed = True
+                                self.replace_movie(rename)
+                            return value
+                        match = server.MEDIA_RE.fullmatch(f"/media/{row.video_id}/r/{row.revision_id}/download.mp4")
+                        assert match is not None
+                        with patch("server._download_identity", side_effect=mutate):
+                            try:
+                                data = app._artifact(snap, "download.mp4", match, "")[0]
+                            except (FileNotFoundError, lib_origin.CacheIntegrityError):
+                                data = expected
+                        self.assertTrue(changed)
+                    else:
+                        if route == "internal":
+                            status, body, _, _ = app._internal_download(row.revision_id)
+                        else:
+                            headers = {"Range": "bytes=2-9"} if route == "range" else {}
+                            status, body, _, _ = app._serve_download(snap, row.video_id, row.revision_id, headers)
+                        self.assertEqual(status, 206 if route == "range" else 200)
+                        assert isinstance(body, server.StreamedBody)
+                        if route == "range":
+                            expected = expected[2:10]
+                        self.replace_movie(rename)
+                        try:
+                            data = b"".join(body)
+                        except lib_origin.CacheIntegrityError:
+                            data = expected
+                        self.assertTrue(body.stream.closed)
+                    self.assertEqual(data, expected)
+                    self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before)
+
+    def test_response_closes_movie_on_completion_head_and_abort(self):
+        app, row, snap = self.serving_app()
+        self.dest.write_bytes(b"complete-remux-output" * 40000)
+        self.bind()
+        self.assertTrue(server._download_ready(cast(lib_origin.Origin, self.origin)))
+        httpd = server.serve(app, "127.0.0.1", 0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        for outcome in ("complete", "head", "body_abort", "header_abort", "reset"):
+            with self.subTest(outcome=outcome):
+                before = len(list(Path("/proc/self/fd").iterdir()))
+                status, body, content_type, extra = app._serve_download(snap, row.video_id, row.revision_id, {})
+                self.assertEqual(status, 200)
+                assert isinstance(body, server.StreamedBody)
+                self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before + 1)
+                stream = body.stream
+                fd = stream.fileno()
+                handler_type = cast(type, httpd.RequestHandlerClass)
+                handler = object.__new__(handler_type)
+                handler.command = "HEAD" if outcome == "head" else "GET"
+                handler.send_response = lambda status: None
+                handler.send_header = lambda *args: None
+                handler.end_headers = lambda: None
+                handler.wfile = SimpleNamespace(write=lambda chunk: None)
+                def abort(*args):
+                    raise ConnectionResetError() if outcome == "reset" else BrokenPipeError()
+                if outcome == "header_abort":
+                    handler.end_headers = abort
+                elif outcome in {"body_abort", "reset"}:
+                    handler.wfile.write = abort
+                try:
+                    handler._emit(status, body, content_type, extra)
+                except ConnectionResetError:
+                    self.assertEqual(outcome, "reset")
+                self.assertTrue(stream.closed)
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before)
+
+    def test_rejected_response_closes_admitted_movie(self):
+        app, row, snap = self.serving_app()
+        self.build()
+        self.assertTrue(server._download_ready(cast(lib_origin.Origin, self.origin)))
+        cases = (
+            ({"Range": "bytes=9999-"}, patch.object(app, "_recheck", wraps=app._recheck), 416),
+            ({}, patch.object(app, "_recheck", return_value=None), 410),
+            ({}, patch.object(app, "_recheck", side_effect=RuntimeError("recheck failed")), 500),
+        )
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        for headers, recheck, expected in cases:
+            with self.subTest(status=expected), recheck:
+                self.assertEqual(app._serve_download(snap, row.video_id, row.revision_id, headers)[0], expected)
+                self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before)
+        with patch.object(app, "_download_current", side_effect=[True, False]):
+            self.assertEqual(app._internal_download(row.revision_id)[0], 409)
+        self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before)
+        with patch("server.os.fdopen", side_effect=OSError("fdopen failed")):
+            self.assertIsNone(app._open_download_media(snap))
+        self.assertEqual(len(list(Path("/proc/self/fd").iterdir())), before)
+
     def test_verification_refuses_identity_changed_during_hash(self):
         self.build()
-        def mutate(path):
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        file_digest = hashlib.file_digest
+        def mutate(stream, algorithm):
+            digest = file_digest(stream, algorithm)
             time.sleep(0.05)
-            path.write_bytes(b"x" * path.stat().st_size)
+            self.dest.write_bytes(b"x" * self.dest.stat().st_size)
             return digest
-        with patch("server.lib_origin.sha256_file", side_effect=mutate):
+        with patch("server.hashlib.file_digest", side_effect=mutate):
             self.assertFalse(server._download_ready(cast(lib_origin.Origin, self.origin)))
         self.assertFalse(server._download_ready(cast(lib_origin.Origin, self.origin), verify_hash=False))
 
@@ -201,15 +339,18 @@ class DownloadReuseTests(unittest.TestCase):
         self.build()
         match = re.match(server.MEDIA_RE, f"/media/{row.video_id}/r/{row.revision_id}/download.mp4")
         assert match is not None
-        with patch.object(app, "_origin_for", return_value=self.origin), patch("server.lib_origin.sha256_file", wraps=lib_origin.sha256_file) as digest:
+        with patch.object(app, "_origin_for", return_value=self.origin), patch("server.hashlib.file_digest", wraps=hashlib.file_digest) as digest:
             for _ in range(3):
-                self.assertEqual(app._download_media_path({"revision": row}), self.dest)
+                body = app._open_download_media({"revision": row})
+                assert body is not None
+                self.assertEqual(body.path, self.dest)
+                self.assertEqual(b"".join(body), self.dest.read_bytes())
                 self.assertEqual(app._artifact({"revision": row}, "download.mp4", match, "")[0], self.dest.read_bytes())
             self.assertEqual(digest.call_count, 1)
             record = json.loads(self.side.read_text())
             record["sha256"] = "0" * 64
             self.side.write_text(json.dumps(record))
-            self.assertIsNone(app._download_media_path({"revision": row}))
+            self.assertIsNone(app._open_download_media({"revision": row}))
             with self.assertRaises(FileNotFoundError):
                 app._artifact({"revision": row}, "download.mp4", match, "")
 
@@ -224,14 +365,17 @@ class DownloadReuseTests(unittest.TestCase):
         match = re.match(server.MEDIA_RE, f"/media/{row.video_id}/r/{row.revision_id}/download.mp4")
         assert match is not None
         with patch.object(app, "_origin_for", return_value=self.origin):
-            self.assertIsNone(app._download_media_path({"revision": row}))
+            self.assertIsNone(app._open_download_media({"revision": row}))
             with self.assertRaises(FileNotFoundError):
                 app._artifact({"revision": row}, "download.mp4", match, "")
             self.build()
-            self.assertEqual(app._download_media_path({"revision": row}), self.dest)
+            body = app._open_download_media({"revision": row})
+            assert body is not None
+            self.assertEqual(body.path, self.dest)
+            body.close()
             self.assertEqual(app._artifact({"revision": row}, "download.mp4", match, "")[0], self.dest.read_bytes())
             self.dest.write_bytes(b"modified-output")
-            self.assertIsNone(app._download_media_path({"revision": row}))
+            self.assertIsNone(app._open_download_media({"revision": row}))
 
 
 if __name__ == "__main__":

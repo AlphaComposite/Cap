@@ -171,7 +171,10 @@ class RevisionCompatibilityTests(unittest.TestCase):
         status, body, _, _ = self.app._internal_artifact(match)
         self.assertEqual(status, 200, body)
         self.assertIn(b"#EXTINF:1.0,", body)
-        self.assertEqual(self.app._download_media_path(self.snap), self.legacy_cache / "download.mp4")
+        body = self.app._open_download_media(self.snap)
+        assert body is not None
+        self.assertEqual(body.path, self.legacy_cache / "download.mp4")
+        body.close()
 
     def test_download_request_and_worker_select_persisted_v2(self):
         with patch("server.remux_download"):

@@ -28,7 +28,10 @@ class DurableExportTests(unittest.TestCase):
             path = app.cache / "ns" / namespace / "download.mp4"
             path.parent.mkdir(parents=True)
             path.write_bytes(b"edited-final-bytes")
-            app._download_media_path = Mock(return_value=path)
+            stream = path.open("rb")
+            self.addCleanup(stream.close)
+            body = server.StreamedBody(path, stream, server._download_identity(path.stat(), ""))
+            app._open_download_media = Mock(return_value=body)
             server._write_namespace(app.cache, row.revision_id, "a" * 64)
             route = f"/internal/revisions/{row.revision_id}/download"
             auth = service_auth.sign_request(app.service_secret, "GET", route, b"", now=1000)
