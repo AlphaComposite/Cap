@@ -355,6 +355,7 @@ class DownloadTests(unittest.TestCase):
         payload = (pattern * ((size // len(pattern)) + 1))[:size]
         dest.write_bytes(payload)
         lib_origin.sidecar_path(dest).write_text(json.dumps({"namespace": "/".join(dest.relative_to(self.cache / "ns").parts[:-1]), "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}))
+        self.assertEqual(self._post_download()[0], 200)
         token = grant_mod.mint(GRANT, claims(artifact="download"))
         playback = grant_mod.mint(GRANT, claims())
         path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
