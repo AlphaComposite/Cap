@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -140,6 +142,76 @@ class DownloadReuseTests(unittest.TestCase):
             self.assertEqual(app.download_builds, 1)
             self.assertEqual(self.dest.read_bytes(), b"complete-remux-output")
             self.assertEqual(len(self.calls), 2)
+
+    def test_streaming_paths_refuse_same_length_corruption(self):
+        store = MemoryPublication()
+        row = RevisionRow("revisionreuse01", "videoreuse01", "intent", "sourcereuse01", 1, "CURRENT")
+        store.put_revision(row)
+        store.put_publication(PublicationRow(row.video_id, row.revision_id, 1, 2, 3, 1))
+        app = server.OriginApp(store, LocalObjectStore(self.root), self.root / "cache", b"g" * 32, b"s" * 32)
+        app._persist_ranges(row.revision_id, [])
+        self.origin.namespace = "/".join(char * 64 for char in "abcd")
+        self.origin.rev = "c" * 64
+        self.origin.cache = app.cache / "ns" / self.origin.namespace
+        self.origin.cache.mkdir(parents=True)
+        self.dest = self.origin.cache / "download.mp4"
+        self.side = lib_origin.sidecar_path(self.dest)
+        server._write_namespace(app.cache, row.revision_id, self.origin.rev)
+        snap = {"revision": row}
+        match = re.match(server.MEDIA_RE, f"/media/{row.video_id}/r/{row.revision_id}/download.mp4")
+        assert match is not None
+        with patch.object(app, "_origin_for", return_value=self.origin):
+            for warm in (False, True):
+                with self.subTest(warm=warm):
+                    self.build()
+                    if warm:
+                        self.assertTrue(server._download_ready(cast(lib_origin.Origin, self.origin)))
+                    stat = self.dest.stat()
+                    time.sleep(0.05)
+                    self.dest.write_bytes(b"x" * stat.st_size)
+                    os.utime(self.dest, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    self.assertEqual(self.dest.stat().st_size, stat.st_size)
+                    self.assertEqual(self.dest.stat().st_mtime_ns, stat.st_mtime_ns)
+                    self.assertNotEqual(self.dest.stat().st_ctime_ns, stat.st_ctime_ns)
+                    self.assertIsNone(app._download_media_path(snap))
+                    for headers in ({}, {"Range": "bytes=0-7"}):
+                        self.assertEqual(app._serve_download(snap, row.video_id, row.revision_id, headers)[0], 202)
+                    self.assertEqual(app._internal_download(row.revision_id)[0], 404)
+                    with self.assertRaises(FileNotFoundError):
+                        app._artifact(snap, "download.mp4", match, "")
+
+    def test_verification_refuses_identity_changed_during_hash(self):
+        self.build()
+        def mutate(path):
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            time.sleep(0.05)
+            path.write_bytes(b"x" * path.stat().st_size)
+            return digest
+        with patch("server.lib_origin.sha256_file", side_effect=mutate):
+            self.assertFalse(server._download_ready(cast(lib_origin.Origin, self.origin)))
+        self.assertFalse(server._download_ready(cast(lib_origin.Origin, self.origin), verify_hash=False))
+
+    def test_streaming_identity_reuses_hash_and_fences_marker_changes(self):
+        store = MemoryPublication()
+        row = RevisionRow("revisionreuse01", "videoreuse01", "intent", "sourcereuse01", 1, "CURRENT")
+        app = server.OriginApp(store, LocalObjectStore(self.root), self.root / "cache", b"g" * 32, b"s" * 32)
+        app._persist_ranges(row.revision_id, [])
+        self.origin.rev = "content-revision"
+        server._write_namespace(app.cache, row.revision_id, self.origin.rev)
+        self.build()
+        match = re.match(server.MEDIA_RE, f"/media/{row.video_id}/r/{row.revision_id}/download.mp4")
+        assert match is not None
+        with patch.object(app, "_origin_for", return_value=self.origin), patch("server.lib_origin.sha256_file", wraps=lib_origin.sha256_file) as digest:
+            for _ in range(3):
+                self.assertEqual(app._download_media_path({"revision": row}), self.dest)
+                self.assertEqual(app._artifact({"revision": row}, "download.mp4", match, "")[0], self.dest.read_bytes())
+            self.assertEqual(digest.call_count, 1)
+            record = json.loads(self.side.read_text())
+            record["sha256"] = "0" * 64
+            self.side.write_text(json.dumps(record))
+            self.assertIsNone(app._download_media_path({"revision": row}))
+            with self.assertRaises(FileNotFoundError):
+                app._artifact({"revision": row}, "download.mp4", match, "")
 
     def test_media_path_refuses_unverified_download(self):
         store = MemoryPublication()

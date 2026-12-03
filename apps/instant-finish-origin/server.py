@@ -263,6 +263,11 @@ def _encode_uncut_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlo
         proc.wait(timeout=5)
 
 
+def _download_identity(path: Path, digest: str) -> tuple:
+    stat = path.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, digest)
+
+
 def _download_ready(origin: lib_origin.Origin, *, verify_hash: bool = True) -> bool:
     dest = origin.cache / "download.mp4"
     side = lib_origin.sidecar_path(dest)
@@ -271,11 +276,20 @@ def _download_ready(origin: lib_origin.Origin, *, verify_hash: bool = True) -> b
     try:
         record = json.loads(side.read_text())
         size = dest.stat().st_size
-        return (isinstance(record, dict) and size >= 8
+        valid = (isinstance(record, dict) and size >= 8
                 and record.get("namespace") == origin.namespace
                 and record.get("size") == size
-                and _sha64(record.get("sha256", ""))
-                and (not verify_hash or record["sha256"] == lib_origin.sha256_file(dest)))
+                and _sha64(record.get("sha256", "")))
+        if not valid:
+            return False
+        identity = _download_identity(dest, record["sha256"])
+        verified = getattr(origin, "_verified_download_identity", None)
+        if not verify_hash and verified is not None:
+            return identity == verified
+        if record["sha256"] != lib_origin.sha256_file(dest) or identity != _download_identity(dest, record["sha256"]):
+            return False
+        setattr(origin, "_verified_download_identity", identity)
+        return True
     except (OSError, ValueError):
         return False
 
@@ -1258,7 +1272,7 @@ class OriginApp:
             return read_verified_side(self.service_secret, self.cache, rev.revision_id, "thumbnail.jpg"), "image/jpeg"
         if kind == "download.mp4":
             path = origin.cache / "download.mp4"
-            if not _download_ready(origin):
+            if not _download_ready(origin, verify_hash=False):
                 raise FileNotFoundError("revision mp4 is not required before finish")
             return path.read_bytes(), "video/mp4"
         raise FileNotFoundError(kind)
