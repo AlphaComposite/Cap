@@ -1080,6 +1080,7 @@ class Origin:
         self.ranges = ranges
         choices: list[tuple[int, str | None, str]] = [(SEGMENT_PLAN_VERSION, None, "23")]
         if expected_rev is not None:
+            choices.append((SEGMENT_PLAN_VERSION, "2", "23"))
             choices.extend((version, threads, "18") for version in (SEGMENT_PLAN_VERSION, 2) for threads in (None, "4"))
         for version, threads, crf in choices:
             self.profile = Profile(self.profile.timescale, self.profile.width, self.profile.height, threads, crf)

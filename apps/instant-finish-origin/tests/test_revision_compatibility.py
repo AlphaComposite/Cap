@@ -135,6 +135,24 @@ class RevisionCompatibilityTests(unittest.TestCase):
         self.assertEqual(server._namespace(self.cache, REV), rev)
         self.assertEqual(lib_origin.jit_options()["threads"], "2")
 
+    def test_crf23_two_thread_revision_survives_current_four_cpu_bound(self):
+        profile = lib_origin.Profile(1000, 320, 180, "2")
+        encoder = lib_origin.encoder_config_hash(profile)
+        rev = lib_origin.revision_content_hash(RANGES, "c" * 64, encoder)
+        with patch("lib_origin.encoder_threads", return_value="4"):
+            fresh = lib_origin.Origin(self.mezz, self.audio, self.cache, RANGES, "c" * 64)
+            self.assertIsNone(fresh.profile.encoder_thread_count)
+            self.assertEqual(fresh.profile.crf, "23")
+            args = lib_origin.jit_args(fresh.profile)
+            self.assertEqual(args[args.index("-threads") + 1], "4")
+            self.assertNotEqual(fresh.rev, rev)
+            restored = lib_origin.Origin(self.mezz, self.audio, self.cache, RANGES, "c" * 64, expected_rev=rev)
+            self.assertEqual(restored.rev, rev)
+            self.assertEqual(restored.encoder_hash, encoder)
+            self.assertEqual(restored.profile, profile)
+            with self.assertRaisesRegex(lib_origin.CacheIntegrityError, "intent mismatch"):
+                lib_origin.Origin(self.mezz, self.audio, self.cache, RANGES, "c" * 64, expected_rev="d" * 64)
+
     def test_v2_without_keyframes_retains_historical_whole_prefix(self):
         self.keys.clear()
         playlist = self.artifact("playlist.m3u8")
