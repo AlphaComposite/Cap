@@ -12,6 +12,7 @@ import {
 	UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import { serverEnv } from "@cap/env";
+import { isTransientHttpStatus } from "@/lib/http-status";
 import { runtimeS3Client } from "@/lib/instant-finish-source-relocate";
 import type { OriginClient } from "@/lib/revision-publication-origin";
 import type { editRevision } from "../../../packages/database/schema";
@@ -61,14 +62,11 @@ function transientDownloadError(error: unknown, depth = 0): boolean {
 		status !== undefined &&
 		status >= 400 &&
 		status <= 499 &&
-		status !== 408 &&
-		status !== 429
+		!isTransientHttpStatus(status)
 	)
 		return false;
 	return (
-		status === 408 ||
-		status === 429 ||
-		(status !== undefined && status >= 500 && status <= 599) ||
+		(status !== undefined && isTransientHttpStatus(status)) ||
 		[
 			"ServiceUnavailable",
 			"InternalError",

@@ -7,6 +7,7 @@ import type { AiGenerationLanguage } from "@cap/web-domain";
 import { sql } from "drizzle-orm";
 import { FatalError, RetryableError } from "workflow";
 import { z } from "zod";
+import { isTransientHttpStatus } from "@/lib/http-status";
 
 export const SPEAKER_LABEL_JOB = "speaker-label-submit";
 const LEGACY_TRANSCRIPT_JOB = "legacy-transcript-submit";
@@ -651,7 +652,7 @@ export async function pollSpeakerLabelTranscript(claim: SpeakerLabelClaim) {
 			) {
 				return parsed.data;
 			}
-		} else if (response.status === 429 || response.status >= 500) {
+		} else if (isTransientHttpStatus(response.status)) {
 			const retryAfter = response.headers.get("Retry-After");
 			const seconds = retryAfter === null ? Number.NaN : Number(retryAfter);
 			const delay = Number.isFinite(seconds)

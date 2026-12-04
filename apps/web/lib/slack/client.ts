@@ -1,4 +1,5 @@
 import { serverEnv } from "@cap/env";
+import { isTransientHttpStatus } from "@/lib/http-status";
 
 export const SLACK_BOT_SCOPES = [
 	"links:read",
@@ -199,7 +200,7 @@ export const sendSlackUnfurl = async ({
 			const body = await parseSlackResponse(response);
 			if (response.ok && body.ok === true) return;
 
-			const retryable = response.status === 429 || response.status >= 500;
+			const retryable = isTransientHttpStatus(response.status);
 			if (!retryable || attempt === 3) {
 				throw new SlackUnfurlError(
 					`Slack unfurl failed: ${typeof body.error === "string" ? body.error : response.status}`,

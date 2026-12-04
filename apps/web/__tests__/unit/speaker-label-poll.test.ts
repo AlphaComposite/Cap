@@ -194,7 +194,7 @@ it.each(["4", "Wed, 25 Nov 2026 08:00:04 GMT"])(
 	},
 );
 
-it.each([429, 503])(
+it.each([408, 429, 503])(
 	"stops retrying HTTP %s at the durable deadline",
 	async (status) => {
 		const fetcher = vi.fn(async () => new Response("retry", { status }));
