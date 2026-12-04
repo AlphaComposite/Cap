@@ -64,6 +64,8 @@ function transientDownloadError(error: unknown, depth = 0): boolean {
 	)
 		return false;
 	return (
+		status === 408 ||
+		status === 429 ||
 		(status !== undefined && status >= 500 && status <= 599) ||
 		[
 			"ServiceUnavailable",

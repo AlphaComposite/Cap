@@ -257,6 +257,24 @@ describe("immutable verified edited artifacts", () => {
 		expect(Buffer.isBuffer(puts[0]?.input.Body)).toBe(true);
 		expect(puts[0]?.input.Body).toBe(puts[1]?.input.Body);
 	});
+	it.each([408, 429])(
+		"retries HTTP %s despite an unknown error name",
+		async (status) => {
+			let attempts = 0;
+			const backend = store({
+				uploadError: () =>
+					++attempts === 1
+						? { name: "SomethingElse", $metadata: { httpStatusCode: status } }
+						: undefined,
+			});
+			expect((await persist(backend)).validation).toBe("verified");
+			expect(
+				backend.commands.filter(
+					(command) => command instanceof PutObjectCommand,
+				),
+			).toHaveLength(2);
+		},
+	);
 	it.each(["AccessDenied", "InvalidPart"])(
 		"does not retry permanent %s and aborts multipart",
 		async (name) => {
