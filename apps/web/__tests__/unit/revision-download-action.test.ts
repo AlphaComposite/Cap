@@ -280,6 +280,25 @@ describe("revision download job plan", () => {
 		});
 		expect(downloadFailureClass(error)).toBe("HlsCaptionsChanged");
 	});
+	it("never reads the message of a named error and never throws", () => {
+		const named = new TypeError("x");
+		let reads = 0;
+		Object.defineProperty(named, "message", {
+			get: () => {
+				reads += 1;
+				throw new Error("boom");
+			},
+		});
+		expect(downloadFailureClass(named)).toBe("TypeError");
+		expect(reads).toBe(0);
+		const generic = new Error("x");
+		Object.defineProperty(generic, "message", {
+			get: () => {
+				throw new Error("boom");
+			},
+		});
+		expect(downloadFailureClass(generic)).toBe("Error");
+	});
 	it("retries a building origin without counting a failure, then yields", () => {
 		const building = planDownloadAttempt({
 			current: false,

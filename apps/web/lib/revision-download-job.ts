@@ -127,17 +127,23 @@ const DOWNLOAD_FAILURE_MESSAGES = new Set([
 ]);
 
 export function downloadFailureClass(error: unknown): string {
-	const name = error instanceof Error ? error.name : "Error";
-	const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
-	// Read once: the value returned is the value that was checked.
-	const message: unknown = error instanceof Error ? error.message : undefined;
-	if (
-		name === "Error" &&
-		typeof message === "string" &&
-		DOWNLOAD_FAILURE_MESSAGES.has(message)
-	)
-		return message;
-	return typeof name === "string" && identifier.test(name) ? name : "Error";
+	// Runs inside catch blocks: never throws, reads each property at most once.
+	try {
+		if (!(error instanceof Error)) return "Error";
+		const name: unknown = error.name;
+		if (name === "Error") {
+			const message: unknown = error.message;
+			return typeof message === "string" &&
+				DOWNLOAD_FAILURE_MESSAGES.has(message)
+				? message
+				: "Error";
+		}
+		return typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
+			? name
+			: "Error";
+	} catch {
+		return "Error";
+	}
 }
 
 export function alertRevisionDownloadFailure(detail: {
