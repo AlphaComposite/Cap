@@ -694,22 +694,41 @@ fn send_with_stall_budget_flume_until<T>(
     health_tx: &HealthSender,
     budget: Duration,
 ) -> StallSendOutcome {
+    send_with_stall_budget_flume_on_blocked(tx, frame, source, health_tx, budget, || {})
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn send_with_stall_budget_flume_on_blocked<T>(
+    tx: &flume::Sender<T>,
+    frame: T,
+    source: &'static str,
+    health_tx: &HealthSender,
+    budget: Duration,
+    on_blocked: impl FnOnce(),
+) -> StallSendOutcome {
     let start = Instant::now();
     let deadline = start + budget;
-    match tx.send_deadline(frame, deadline) {
+    match tx.try_send(frame) {
         Ok(()) => StallSendOutcome::Sent,
-        Err(flume::SendTimeoutError::Timeout(_)) => {
-            let waited_ms = start.elapsed().as_millis() as u64;
-            emit_health(
-                health_tx,
-                PipelineHealthEvent::Stalled {
-                    source: source.to_string(),
-                    waited_ms,
-                },
-            );
-            StallSendOutcome::StalledAndDropped { waited_ms }
+        Err(flume::TrySendError::Disconnected(_)) => StallSendOutcome::Disconnected,
+        Err(flume::TrySendError::Full(frame)) => {
+            on_blocked();
+            match tx.send_deadline(frame, deadline) {
+                Ok(()) => StallSendOutcome::Sent,
+                Err(flume::SendTimeoutError::Timeout(_)) => {
+                    let waited_ms = start.elapsed().as_millis() as u64;
+                    emit_health(
+                        health_tx,
+                        PipelineHealthEvent::Stalled {
+                            source: source.to_string(),
+                            waited_ms,
+                        },
+                    );
+                    StallSendOutcome::StalledAndDropped { waited_ms }
+                }
+                Err(flume::SendTimeoutError::Disconnected(_)) => StallSendOutcome::Disconnected,
+            }
         }
-        Err(flume::SendTimeoutError::Disconnected(_)) => StallSendOutcome::Disconnected,
     }
 }
 
@@ -7346,21 +7365,29 @@ mod tests {
             let (tx, rx) = flume::bounded::<u32>(1);
             tx.try_send(1).expect("priming send should succeed");
             let (health_tx, mut health_rx) = new_health_channel();
+            let (blocked_tx, blocked_rx) = std::sync::mpsc::sync_channel(0);
+            let send_tx = tx.clone();
 
-            let drain_handle = std::thread::spawn(move || {
-                rx.recv().expect("receiver should drain priming value");
-                rx
+            let send_handle = std::thread::spawn(move || {
+                send_with_stall_budget_flume_on_blocked(
+                    &send_tx,
+                    2,
+                    "test-source",
+                    &health_tx,
+                    Duration::from_secs(5),
+                    || {
+                        blocked_tx
+                            .send(())
+                            .expect("test should wait for a blocked send");
+                    },
+                )
             });
 
-            let outcome = send_with_stall_budget_flume_until(
-                &tx,
-                2,
-                "test-source",
-                &health_tx,
-                Duration::from_secs(5),
-            );
-
-            let _rx = drain_handle.join().unwrap();
+            blocked_rx
+                .recv()
+                .expect("sender must observe a full channel before waiting");
+            rx.recv().expect("receiver should drain priming value");
+            let outcome = send_handle.join().unwrap();
             assert_eq!(outcome, StallSendOutcome::Sent);
             assert!(
                 drain_health_events(&mut health_rx).is_empty(),
