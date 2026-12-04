@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
 	isSpeakerLabelCanary,
+	isSpeakerLabelCompletedSource,
 	loadSpeakerLabelClaim,
 	loadSpeakerLabelSource,
 	pollSpeakerLabelTranscript,
@@ -88,6 +89,13 @@ it("labels new browser recordings after the production cutoff, never older or un
 	).toBe(false);
 	for (const type of ["desktopMP4", "desktopSegments", "local"]) {
 		expect(
+			isSpeakerLabelCompletedSource({
+				sourceType: type,
+				liveTranscript: null,
+				edited: 0,
+			}),
+		).toBe(false);
+		expect(
 			isSpeakerLabelCanary({
 				...video,
 				source: { type },
@@ -102,8 +110,41 @@ it("labels new browser recordings after the production cutoff, never older or un
 			createdAt: new Date(),
 		}),
 	).toBe(false);
+	expect(
+		isSpeakerLabelCanary({ ...video, createdAt: new Date(), edited: 1 }),
+	).toBe(false);
 	env.since = undefined;
 	expect(isSpeakerLabelCanary({ ...video, createdAt: new Date() })).toBe(false);
+});
+
+it("rejects loader sources the cutoff predicate would also reject", async () => {
+	const source = {
+		...claim,
+		sourceKey: `private/source/${claim.videoId}/original`,
+		sourceType: "webMP4",
+		transcriptionStatus: null,
+		liveTranscript: null,
+		edited: 0,
+		uploadPhase: null,
+	};
+	const load = (row: typeof source) =>
+		loadSpeakerLabelSource(claim.videoId, claim.ownerId, {
+			execute: vi.fn().mockResolvedValue([[row]]),
+		});
+	await expect(load(source)).resolves.toMatchObject({
+		sourceKey: source.sourceKey,
+	});
+	for (const type of ["desktopMP4", "desktopSegments", "local"]) {
+		await expect(load({ ...source, sourceType: type })).rejects.toThrow(
+			"completed original source unavailable",
+		);
+	}
+	await expect(
+		load({ ...source, liveTranscript: { status: "active" } }),
+	).rejects.toThrow("completed original source unavailable");
+	await expect(load({ ...source, edited: 1 })).rejects.toThrow(
+		"completed original source unavailable",
+	);
 });
 
 it.each(["queued", "processing"])(
