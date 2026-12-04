@@ -377,6 +377,7 @@ def remux_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlot, curre
         os.replace(tmp_out, dest)
         private(dest)
         atomic_write(lib_origin.sidecar_path(dest), json.dumps(record, sort_keys=True).encode(), sync=False)
+        setattr(origin, "_verified_download_identity", None)
     finally:
         for path in (tmp_in, tmp_out):
             if path.exists():
