@@ -24,6 +24,8 @@ export type DownloadReceipt = NonNullable<
 type StoredDownloadReceipt = Omit<DownloadReceipt, "hls">;
 export type HlsSnapshot = NonNullable<DownloadReceipt["hls"]>["snapshot"];
 export const HLS_ARTIFACT_BYTES = 32 * 1024 * 1024;
+// Must match SIDE_MAX_BYTES in apps/instant-finish-origin/server.py.
+const HLS_SIDE_MAX_BYTES = 4 * 1024 * 1024;
 export const HLS_MAX_SEGMENTS = 10000;
 export type DownloadIdentity = Pick<
 	DownloadReceipt,
@@ -463,12 +465,21 @@ export async function persistRevisionHls(
 		)
 			throw new Error("HlsCaptionsChanged");
 		if (name === "chapters.json") {
+			const document: unknown = JSON.parse(bytes.toString("utf8"));
+			if (
+				document === null ||
+				typeof document !== "object" ||
+				Array.isArray(document)
+			)
+				throw new Error("HlsChaptersInvalid");
 			bytes = Buffer.from(
 				JSON.stringify({
-					...JSON.parse(bytes.toString("utf8")),
+					...document,
 					chapters: snapshot.chapters,
 				}),
 			);
+			if (bytes.length > HLS_SIDE_MAX_BYTES)
+				throw new Error("HlsChaptersTooLarge");
 			headers.set("content-length", String(bytes.length));
 		}
 		if (

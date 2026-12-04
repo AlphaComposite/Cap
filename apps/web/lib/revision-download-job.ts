@@ -93,16 +93,50 @@ export function planDownloadAttempt(input: {
 	};
 }
 
+const DOWNLOAD_FAILURE_MESSAGES = new Set([
+	"ArtifactStreamUnavailable",
+	"DownloadHeadMismatch",
+	"DownloadIdentityMismatch",
+	"DownloadLengthMismatch",
+	"DownloadMultipartIdentityMissing",
+	"DownloadPartReceiptMissing",
+	"DownloadReadbackIdentityMismatch",
+	"DownloadReadbackLengthMismatch",
+	"DownloadReadbackMismatch",
+	"DownloadReceiptInvalid",
+	"DownloadResponseMismatch",
+	"DownloadResponseOverflow",
+	"DownloadResponseTruncated",
+	"DownloadRevisionMissing",
+	"DownloadStreamUnavailable",
+	"DownloadUploadIncomplete",
+	"DownloadVersionMissing",
+	"HlsBodyMissing",
+	"HlsBodyTooLarge",
+	"HlsCaptionsChanged",
+	"HlsChaptersInvalid",
+	"HlsChaptersTooLarge",
+	"HlsCompletionFenceChanged",
+	"HlsNameMissing",
+	"HlsPlaylistInvalid",
+	"HlsReadChecksumMismatch",
+	"HlsReadIdentityMismatch",
+	"HlsSizeInvalid",
+	"HlsStreamUnavailable",
+	"HlsThumbnailChanged",
+]);
+
 export function downloadFailureClass(error: unknown): string {
 	const name = error instanceof Error ? error.name : "Error";
 	const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
 	if (
 		name === "Error" &&
 		error instanceof Error &&
-		identifier.test(error.message)
+		typeof error.message === "string" &&
+		DOWNLOAD_FAILURE_MESSAGES.has(error.message)
 	)
 		return error.message;
-	return identifier.test(name) ? name : "Error";
+	return typeof name === "string" && identifier.test(name) ? name : "Error";
 }
 
 export function alertRevisionDownloadFailure(detail: {
