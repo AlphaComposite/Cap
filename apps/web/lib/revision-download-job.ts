@@ -95,7 +95,14 @@ export function planDownloadAttempt(input: {
 
 export function downloadFailureClass(error: unknown): string {
 	const name = error instanceof Error ? error.name : "Error";
-	return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : "Error";
+	const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
+	if (
+		name === "Error" &&
+		error instanceof Error &&
+		identifier.test(error.message)
+	)
+		return error.message;
+	return identifier.test(name) ? name : "Error";
 }
 
 export function alertRevisionDownloadFailure(detail: {

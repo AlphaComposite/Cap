@@ -561,7 +561,7 @@ describe("exact durable HLS", () => {
 			).resolves.toEqual(expected);
 		},
 	);
-	it("persists every exact playlist member and side artifact without changing its namespace", async () => {
+	it("persists every playlist member and snapshot side artifact without changing its namespace", async () => {
 		const backend = store();
 		const source = origin();
 		const playlist = Buffer.from(
@@ -627,12 +627,16 @@ describe("exact durable HLS", () => {
 			[...artifacts.keys()].sort(),
 		);
 		for (const [name, bytes] of artifacts) {
+			const expected =
+				name === "chapters.json"
+					? Buffer.from(JSON.stringify({ chapters: input.includeHls.chapters }))
+					: bytes;
 			const member = actual.hls?.artifacts[name];
 			expect(member?.namespace).toBe(namespace);
 			expect(member?.sha256).toBe(
-				createHash("sha256").update(bytes).digest("hex"),
+				createHash("sha256").update(expected).digest("hex"),
 			);
-			expect(backend.versions.get(member?.key ?? "")?.equals(bytes)).toBe(true);
+			expect(backend.versions.get(member?.key ?? "")).toEqual(expected);
 		}
 		expect(streamArtifact).toHaveBeenCalledTimes(7);
 	});

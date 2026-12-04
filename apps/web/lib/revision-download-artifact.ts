@@ -449,11 +449,12 @@ export async function persistRevisionHls(
 			name,
 			signal: input.signal,
 		});
-		const bytes = await boundedBody(
+		let bytes = await boundedBody(
 			response.body,
 			name === "playlist.m3u8" ? 1024 * 1024 : HLS_ARTIFACT_BYTES,
 			input.signal,
 		);
+		const headers = new Headers(response.headers);
 		if (name === "playlist.m3u8")
 			names = hlsArtifactNames(bytes.toString("utf8"));
 		if (
@@ -461,14 +462,15 @@ export async function persistRevisionHls(
 			!bytes.equals(Buffer.from(snapshot.captionsVtt))
 		)
 			throw new Error("HlsCaptionsChanged");
-		if (
-			name === "chapters.json" &&
-			JSON.stringify(
-				hlsSnapshot({ chapters: JSON.parse(bytes.toString("utf8")).chapters })
-					.chapters,
-			) !== JSON.stringify(snapshot.chapters)
-		)
-			throw new Error("HlsChaptersChanged");
+		if (name === "chapters.json") {
+			bytes = Buffer.from(
+				JSON.stringify({
+					...JSON.parse(bytes.toString("utf8")),
+					chapters: snapshot.chapters,
+				}),
+			);
+			headers.set("content-length", String(bytes.length));
+		}
 		if (
 			name === "thumbnail.jpg" &&
 			snapshot.thumbnailSha256 &&
@@ -487,6 +489,7 @@ export async function persistRevisionHls(
 				...input.origin,
 				streamArtifact: async () => ({
 					...response,
+					headers,
 					body: new Response(new Uint8Array(bytes)).body,
 				}),
 			},
