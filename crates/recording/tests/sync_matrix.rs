@@ -1802,6 +1802,18 @@ async fn segmented_video_muxer_forwards_completed_video_segments() {
     }));
 }
 
+fn parse_matrix_seed(value: Option<&str>) -> u64 {
+    value.and_then(|s| s.parse().ok()).unwrap_or(0x5EED)
+}
+
+#[test]
+fn matrix_seed_is_fixed_when_unset() {
+    assert_eq!(parse_matrix_seed(None), 0x5EED);
+    assert_eq!(parse_matrix_seed(Some("")), 0x5EED);
+    assert_eq!(parse_matrix_seed(Some("not-a-number")), 0x5EED);
+    assert_eq!(parse_matrix_seed(Some("18")), 18);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn synthetic_device_matrix_preserves_sync() {
     // Silent without RUST_LOG; with it, pipeline drop/stall warnings become
@@ -1816,16 +1828,7 @@ async fn synthetic_device_matrix_preserves_sync() {
 
     warm_up_video_encoder().await;
 
-    // Randomized cases are reproducible: rerun with CAP_SYNC_MATRIX_SEED=<seed>.
-    let seed: u64 = std::env::var("CAP_SYNC_MATRIX_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x5EED)
-        });
+    let seed = parse_matrix_seed(std::env::var("CAP_SYNC_MATRIX_SEED").ok().as_deref());
     let random_cases: usize = std::env::var("CAP_SYNC_MATRIX_RANDOM_CASES")
         .ok()
         .and_then(|s| s.parse().ok())

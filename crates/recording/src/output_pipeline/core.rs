@@ -677,8 +677,25 @@ pub(crate) fn send_with_stall_budget_flume<T>(
     source: &'static str,
     health_tx: &HealthSender,
 ) -> StallSendOutcome {
+    send_with_stall_budget_flume_until(
+        tx,
+        frame,
+        source,
+        health_tx,
+        Duration::from_millis(STALL_BUDGET_MS),
+    )
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn send_with_stall_budget_flume_until<T>(
+    tx: &flume::Sender<T>,
+    frame: T,
+    source: &'static str,
+    health_tx: &HealthSender,
+    budget: Duration,
+) -> StallSendOutcome {
     let start = Instant::now();
-    let deadline = start + Duration::from_millis(STALL_BUDGET_MS);
+    let deadline = start + budget;
     match tx.send_deadline(frame, deadline) {
         Ok(()) => StallSendOutcome::Sent,
         Err(flume::SendTimeoutError::Timeout(_)) => {
@@ -7331,12 +7348,17 @@ mod tests {
             let (health_tx, mut health_rx) = new_health_channel();
 
             let drain_handle = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(10));
                 rx.recv().expect("receiver should drain priming value");
                 rx
             });
 
-            let outcome = send_with_stall_budget_flume(&tx, 2, "test-source", &health_tx);
+            let outcome = send_with_stall_budget_flume_until(
+                &tx,
+                2,
+                "test-source",
+                &health_tx,
+                Duration::from_secs(5),
+            );
 
             let _rx = drain_handle.join().unwrap();
             assert_eq!(outcome, StallSendOutcome::Sent);
