@@ -1214,11 +1214,11 @@ class Origin:
         segment = self.segments[index]
         require_kept(segment.frames, self.ranges, self.profile.timescale)
         j0, j1 = self.audio_grid[index]
-        if j1 <= j0:
+        if j1 < j0:
             raise RemovedRangeError(f"segment {index} has no audio grid frames")
         phases: dict = {}
         started = time.perf_counter()
-        pcm, audio_rows = lib_audio.build_encoder_pcm(self.audio_source, self.timeline, j0, j1)
+        pcm, audio_rows = lib_audio.build_encoder_pcm(self.audio_source, self.timeline, j0, j1) if j1 > j0 else (None, [])
         tmp = self.cache / f".encode-{index}-{os.getpid()}-{threading.get_ident()}.mp4"
         leading = index == 0
         tail = 0
@@ -1226,13 +1226,14 @@ class Origin:
             tail = self.timeline.samples - self.timeline.slots[-1].slot_hi
             if tail < 0 or tail >= lib_audio.FRAME:
                 raise RuntimeError(f"audio tail {tail} is not a partial last frame")
-        audio_box: dict = {}
+        audio_box: dict = {"frames": []}
 
         def _run_audio() -> None:
             audio_started = time.perf_counter()
             try:
-                audio_box["frames"] = lib_audio.encode_kept_frames(pcm, j1 - j0, leading=leading)
-                audio_box["aac_pool_miss"] = lib_audio.consume_aac_pool_miss()
+                if pcm is not None:
+                    audio_box["frames"] = lib_audio.encode_kept_frames(pcm, j1 - j0, leading=leading)
+                    audio_box["aac_pool_miss"] = lib_audio.consume_aac_pool_miss()
             except Exception as exc:
                 audio_box["error"] = exc
             finally:
@@ -1256,16 +1257,17 @@ class Origin:
             _raise_if_encode_cancelled()
             raise audio_box["error"]
         _raise_if_encode_cancelled()
-        media = lib_audio.mux_audio(
-            media,
-            audio_box["frames"],
-            lib_audio.audio_tfdt(j0, leading=leading),
-            tail=tail,
-            video_start_ticks=segment.out_pts,
-            video_duration_ticks=segment.duration_ticks,
-            video_tb=self.profile.timescale,
-            leading=leading,
-        )
+        if j1 > j0:
+            media = lib_audio.mux_audio(
+                media,
+                audio_box["frames"],
+                lib_audio.audio_tfdt(j0, leading=leading),
+                tail=tail,
+                video_start_ticks=segment.out_pts,
+                video_duration_ticks=segment.duration_ticks,
+                video_tb=self.profile.timescale,
+                leading=leading,
+            )
         init_existed = self.init_path.exists() or sidecar_path(self.init_path).exists()
         try:
             self._bind_init(index, init, avcc)
