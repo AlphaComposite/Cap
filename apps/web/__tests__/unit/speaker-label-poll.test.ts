@@ -56,6 +56,7 @@ it("limits selection to the named owner, new video, and cutoff", () => {
 		id: claim.videoId,
 		ownerId: claim.ownerId,
 		createdAt: new Date(),
+		source: { type: "webMP4" },
 	};
 	expect(isSpeakerLabelCanary(video)).toBe(false);
 	env.selection = `${claim.ownerId}/${claim.videoId}/${Date.now()}`;
@@ -66,6 +67,10 @@ it("limits selection to the named owner, new video, and cutoff", () => {
 	expect(isSpeakerLabelCanary({ ...video, id: "another-video" })).toBe(false);
 	expect(
 		isSpeakerLabelCanary({ ...video, createdAt: new Date(Date.now() - 1) }),
+	).toBe(false);
+	expect(isSpeakerLabelCanary({ ...video, edited: 1 })).toBe(false);
+	expect(
+		isSpeakerLabelCanary({ ...video, source: { type: "desktopMP4" } }),
 	).toBe(false);
 	env.selection = `${claim.ownerId}/${claim.videoId}/${Date.now() - 3_600_001}`;
 	expect(isSpeakerLabelCanary(video)).toBe(false);

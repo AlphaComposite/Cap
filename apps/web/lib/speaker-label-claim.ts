@@ -167,15 +167,16 @@ export function isSpeakerLabelCanary(video: {
 	metadata?: { liveTranscript?: unknown } | null;
 	edited?: unknown;
 }): boolean {
+	const completed = isSpeakerLabelCompletedSource({
+		sourceType: video.source?.type,
+		liveTranscript: video.metadata?.liveTranscript,
+		edited: video.edited,
+	});
 	const labelsSince = serverEnv().CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE;
 	if (
 		labelsSince &&
 		video.createdAt.getTime() >= Number(labelsSince) &&
-		isSpeakerLabelCompletedSource({
-			sourceType: video.source?.type,
-			liveTranscript: video.metadata?.liveTranscript,
-			edited: video.edited,
-		})
+		completed
 	)
 		return true;
 	const selection = speakerLabelSelection();
@@ -186,7 +187,8 @@ export function isSpeakerLabelCanary(video: {
 		videoId === video.id &&
 		Number(since) >= Date.now() - 60 * 60 * 1000 &&
 		video.createdAt.getTime() >= Number(since) &&
-		video.createdAt.getTime() <= Date.now()
+		video.createdAt.getTime() <= Date.now() &&
+		completed
 	);
 }
 

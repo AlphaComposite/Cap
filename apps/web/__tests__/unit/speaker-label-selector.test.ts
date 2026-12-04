@@ -72,7 +72,12 @@ afterEach(() => {
 it("sees a late bind for only the exact new owner and recording, until expiry", () => {
 	vi.useFakeTimers();
 	const cutoff = Date.now();
-	const video = { id: videoId, ownerId, createdAt: new Date() };
+	const video = {
+		id: videoId,
+		ownerId,
+		createdAt: new Date(),
+		source: { type: "webMP4" },
+	};
 	expect(isSpeakerLabelCanary(video)).toBe(false);
 	writeFileSync(file, `${ownerId}/${videoId}/${cutoff}`);
 	expect(isSpeakerLabelCanary(video)).toBe(true);
@@ -150,7 +155,14 @@ it("reads the binding if it is published while checking for an absent selector",
 	const staged = join(directory, "staged");
 	writeFileSync(staged, `${ownerId}/${videoId}/${createdAt.getTime()}`);
 	env.beforeList = () => linkSync(staged, file);
-	expect(isSpeakerLabelCanary({ id: videoId, ownerId, createdAt })).toBe(true);
+	expect(
+		isSpeakerLabelCanary({
+			id: videoId,
+			ownerId,
+			createdAt,
+			source: { type: "webMP4" },
+		}),
+	).toBe(true);
 });
 
 it("publishes one complete binding even when two operators bind concurrently", async () => {
