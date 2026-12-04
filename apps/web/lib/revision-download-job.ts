@@ -93,9 +93,57 @@ export function planDownloadAttempt(input: {
 	};
 }
 
+const DOWNLOAD_FAILURE_MESSAGES = new Set([
+	"ArtifactStreamUnavailable",
+	"DownloadHeadMismatch",
+	"DownloadIdentityMismatch",
+	"DownloadLengthMismatch",
+	"DownloadMultipartIdentityMissing",
+	"DownloadPartReceiptMissing",
+	"DownloadReadbackIdentityMismatch",
+	"DownloadReadbackLengthMismatch",
+	"DownloadReadbackMismatch",
+	"DownloadReceiptInvalid",
+	"DownloadResponseMismatch",
+	"DownloadResponseOverflow",
+	"DownloadResponseTruncated",
+	"DownloadRevisionMissing",
+	"DownloadStreamUnavailable",
+	"DownloadUploadIncomplete",
+	"DownloadVersionMissing",
+	"HlsBodyMissing",
+	"HlsBodyTooLarge",
+	"HlsCaptionsChanged",
+	"HlsChaptersInvalid",
+	"HlsChaptersTooLarge",
+	"HlsCompletionFenceChanged",
+	"HlsNameMissing",
+	"HlsPlaylistInvalid",
+	"HlsReadChecksumMismatch",
+	"HlsReadIdentityMismatch",
+	"HlsSizeInvalid",
+	"HlsStreamUnavailable",
+	"HlsThumbnailChanged",
+]);
+
 export function downloadFailureClass(error: unknown): string {
-	const name = error instanceof Error ? error.name : "Error";
-	return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : "Error";
+	// Runs inside catch blocks: never throws, reads each property at most once.
+	try {
+		if (!(error instanceof Error)) return "Error";
+		const name: unknown = error.name;
+		if (name === "Error") {
+			const message: unknown = error.message;
+			return typeof message === "string" &&
+				DOWNLOAD_FAILURE_MESSAGES.has(message)
+				? message
+				: "Error";
+		}
+		return typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
+			? name
+			: "Error";
+	} catch {
+		return "Error";
+	}
 }
 
 export function alertRevisionDownloadFailure(detail: {

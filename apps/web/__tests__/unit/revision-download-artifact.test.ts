@@ -24,6 +24,7 @@ import {
 	downloadRange,
 	hlsArtifactNames,
 	persistRevisionDownload,
+	persistRevisionHls,
 	readDurableHlsArtifact,
 	streamDurableDownload,
 	verifiedDownloadReceipt,
@@ -474,7 +475,181 @@ describe("immutable verified edited artifacts", () => {
 });
 
 describe("exact durable HLS", () => {
-	it("persists every exact playlist member and side artifact without changing its namespace", async () => {
+	function persistChapters(
+		document: unknown,
+		chapters: { title: string; start: number }[],
+	) {
+		const backend = store();
+		const artifacts = new Map([
+			[
+				"playlist.m3u8",
+				Buffer.from(
+					'#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\nseg/0.m4s\n#EXT-X-ENDLIST\n',
+				),
+			],
+			["init.mp4", fixture],
+			["seg/0.m4s", fixture],
+			["captions.vtt", Buffer.from("WEBVTT\n")],
+			["chapters.json", Buffer.from(JSON.stringify(document))],
+			["thumbnail.jpg", fixture],
+		]);
+		const result = persistRevisionHls(
+			{
+				identity,
+				origin: {
+					...origin(),
+					streamArtifact: async ({ name, ...request }) => {
+						const bytes = artifacts.get(name);
+						const stream = bytes && origin(bytes).streamDownload;
+						if (!stream) throw new Error("Missing fixture stream");
+						return stream(request);
+					},
+				},
+				signal: AbortSignal.timeout(5000),
+				bucket: "private",
+				client: backend.client,
+				includeHls: { captionsVtt: "WEBVTT\n", chapters, thumbnailSha256: "" },
+			},
+			namespace,
+		);
+		return { backend, result };
+	}
+
+	it.each([null, 42, true, false, "text", [], [{ title: "Origin", start: 0 }]])(
+		"rejects a non-object chapters document %j before chapters upload",
+		async (document) => {
+			const { backend, result } = persistChapters(document, []);
+			await expect(result).rejects.toThrow("HlsChaptersInvalid");
+			expect(
+				backend.commands.filter(
+					(command) => command instanceof PutObjectCommand,
+				),
+			).toHaveLength(4);
+			expect(backend.versions.size).toBe(4);
+		},
+	);
+
+	it.each([0, 1])(
+		"enforces the origin side limit on rewritten chapter bytes, excess=%i",
+		async (excess) => {
+			const limit = 4 * 1024 * 1024;
+			const chapters = [{ title: "Regenerated — intro", start: 0 }];
+			const padding = "x".repeat(
+				limit +
+					excess -
+					Buffer.byteLength(JSON.stringify({ padding: "", chapters })),
+			);
+			const document = { padding, chapters: [] };
+			expect(Buffer.byteLength(JSON.stringify(document))).toBeLessThanOrEqual(
+				limit,
+			);
+			const { backend, result } = persistChapters(document, chapters);
+			if (excess) {
+				await expect(result).rejects.toThrow("HlsChaptersTooLarge");
+				expect(
+					backend.commands.filter(
+						(command) => command instanceof PutObjectCommand,
+					),
+				).toHaveLength(4);
+				expect(backend.versions.size).toBe(4);
+			} else {
+				const member = (await result).artifacts["chapters.json"];
+				expect(member?.size).toBe(limit);
+				expect(backend.versions.get(member?.key ?? "")).toEqual(
+					Buffer.from(JSON.stringify({ ...document, chapters })),
+				);
+			}
+		},
+	);
+
+	it.each(["chapters.json", "captions.vtt", "thumbnail.jpg"])(
+		"persists snapshot chapters but rejects other side artifact changes: %s",
+		async (changed) => {
+			const backend = store();
+			const source = origin();
+			const document = {
+				chapters: [{ title: "Projected", start: 0.3 }],
+				durationSeconds: 3,
+				metadata: { clock: "output-time" },
+			};
+			const artifacts = new Map([
+				[
+					"playlist.m3u8",
+					Buffer.from(
+						'#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\nseg/0.m4s\n#EXT-X-ENDLIST\n',
+					),
+				],
+				["init.mp4", fixture],
+				["seg/0.m4s", fixture],
+				["captions.vtt", Buffer.from("WEBVTT\n")],
+				["chapters.json", Buffer.from(JSON.stringify(document))],
+				["thumbnail.jpg", fixture],
+			]);
+			const snapshot = {
+				captionsVtt:
+					changed === "captions.vtt" ? "WEBVTT\nchanged" : "WEBVTT\n",
+				chapters: [
+					{ title: "Regenerated — intro", start: 0 },
+					{ title: "Next", start: 1.5 },
+				],
+				thumbnailSha256: createHash("sha256")
+					.update(changed === "thumbnail.jpg" ? "changed" : fixture)
+					.digest("hex"),
+			};
+			if (changed !== "chapters.json")
+				artifacts.set(
+					"chapters.json",
+					Buffer.from(
+						JSON.stringify({ ...document, chapters: snapshot.chapters }),
+					),
+				);
+			const result = persistRevisionDownload({
+				identity,
+				origin: {
+					...source,
+					streamArtifact: async ({ name, ...request }) => {
+						const bytes = artifacts.get(name);
+						const stream = bytes && origin(bytes).streamDownload;
+						if (!stream) throw new Error("Missing fixture stream");
+						return stream(request);
+					},
+				},
+				signal: AbortSignal.timeout(5000),
+				bucket: "private",
+				client: backend.client,
+				includeHls: snapshot,
+			});
+			if (changed !== "chapters.json") {
+				await expect(result).rejects.toThrow(
+					changed === "captions.vtt"
+						? "HlsCaptionsChanged"
+						: "HlsThumbnailChanged",
+				);
+				return;
+			}
+			const actual = await result;
+			expect(verifiedHlsReceipt(actual, identity, snapshot)).toBe(true);
+			const member = actual.hls?.artifacts["chapters.json"];
+			if (!member) throw new Error("Missing chapters receipt");
+			const expected = Buffer.from(
+				JSON.stringify({ ...document, chapters: snapshot.chapters }),
+			);
+			expect(member.namespace).toBe(namespace);
+			expect(member.size).toBe(expected.length);
+			expect(member.sha256).toBe(
+				createHash("sha256").update(expected).digest("hex"),
+			);
+			expect(backend.versions.get(member.key)).toEqual(expected);
+			await expect(
+				readDurableHlsArtifact(
+					member,
+					AbortSignal.timeout(5000),
+					backend.client,
+				),
+			).resolves.toEqual(expected);
+		},
+	);
+	it("persists every playlist member and snapshot side artifact without changing its namespace", async () => {
 		const backend = store();
 		const source = origin();
 		const playlist = Buffer.from(
@@ -540,12 +715,16 @@ describe("exact durable HLS", () => {
 			[...artifacts.keys()].sort(),
 		);
 		for (const [name, bytes] of artifacts) {
+			const expected =
+				name === "chapters.json"
+					? Buffer.from(JSON.stringify({ chapters: input.includeHls.chapters }))
+					: bytes;
 			const member = actual.hls?.artifacts[name];
 			expect(member?.namespace).toBe(namespace);
 			expect(member?.sha256).toBe(
-				createHash("sha256").update(bytes).digest("hex"),
+				createHash("sha256").update(expected).digest("hex"),
 			);
-			expect(backend.versions.get(member?.key ?? "")?.equals(bytes)).toBe(true);
+			expect(backend.versions.get(member?.key ?? "")).toEqual(expected);
 		}
 		expect(streamArtifact).toHaveBeenCalledTimes(7);
 	});

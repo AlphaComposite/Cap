@@ -24,6 +24,8 @@ export type DownloadReceipt = NonNullable<
 type StoredDownloadReceipt = Omit<DownloadReceipt, "hls">;
 export type HlsSnapshot = NonNullable<DownloadReceipt["hls"]>["snapshot"];
 export const HLS_ARTIFACT_BYTES = 32 * 1024 * 1024;
+// Must match SIDE_MAX_BYTES in apps/instant-finish-origin/server.py.
+const HLS_SIDE_MAX_BYTES = 4 * 1024 * 1024;
 export const HLS_MAX_SEGMENTS = 10000;
 export type DownloadIdentity = Pick<
 	DownloadReceipt,
@@ -449,11 +451,12 @@ export async function persistRevisionHls(
 			name,
 			signal: input.signal,
 		});
-		const bytes = await boundedBody(
+		let bytes = await boundedBody(
 			response.body,
 			name === "playlist.m3u8" ? 1024 * 1024 : HLS_ARTIFACT_BYTES,
 			input.signal,
 		);
+		const headers = new Headers(response.headers);
 		if (name === "playlist.m3u8")
 			names = hlsArtifactNames(bytes.toString("utf8"));
 		if (
@@ -461,14 +464,24 @@ export async function persistRevisionHls(
 			!bytes.equals(Buffer.from(snapshot.captionsVtt))
 		)
 			throw new Error("HlsCaptionsChanged");
-		if (
-			name === "chapters.json" &&
-			JSON.stringify(
-				hlsSnapshot({ chapters: JSON.parse(bytes.toString("utf8")).chapters })
-					.chapters,
-			) !== JSON.stringify(snapshot.chapters)
-		)
-			throw new Error("HlsChaptersChanged");
+		if (name === "chapters.json") {
+			const document: unknown = JSON.parse(bytes.toString("utf8"));
+			if (
+				document === null ||
+				typeof document !== "object" ||
+				Array.isArray(document)
+			)
+				throw new Error("HlsChaptersInvalid");
+			bytes = Buffer.from(
+				JSON.stringify({
+					...document,
+					chapters: snapshot.chapters,
+				}),
+			);
+			if (bytes.length > HLS_SIDE_MAX_BYTES)
+				throw new Error("HlsChaptersTooLarge");
+			headers.set("content-length", String(bytes.length));
+		}
 		if (
 			name === "thumbnail.jpg" &&
 			snapshot.thumbnailSha256 &&
@@ -487,6 +500,7 @@ export async function persistRevisionHls(
 				...input.origin,
 				streamArtifact: async () => ({
 					...response,
+					headers,
 					body: new Response(new Uint8Array(bytes)).body,
 				}),
 			},
