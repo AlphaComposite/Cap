@@ -210,6 +210,22 @@ class DownloadReuseTests(unittest.TestCase):
         else:
             self.dest.write_bytes(b"x" * self.dest.stat().st_size)
 
+    def test_readiness_reuses_verified_hash_and_rejects_changed_identity(self):
+        app, row, _ = self.serving_app()
+        self.build()
+        with patch("server.hashlib.file_digest", wraps=hashlib.file_digest) as digest:
+            self.assertEqual(app._request_download(row.revision_id)[0], 200)
+            self.assertEqual(digest.call_count, 1)
+            for _ in range(2):
+                self.assertEqual(app._request_download(row.revision_id)[0], 200)
+            self.assertEqual(digest.call_count, 1)
+            replacement = self.dest.with_suffix(".replacement")
+            replacement.write_bytes(self.dest.read_bytes())
+            replacement.replace(self.dest)
+            with patch("server.threading.Thread.start"):
+                self.assertEqual(app._request_download(row.revision_id)[0], 202)
+            self.assertEqual(digest.call_count, 1)
+
     def test_movie_changed_after_admission_is_not_served(self):
         app, row, snap = self.serving_app()
         for route in ("public", "range", "internal", "artifact"):

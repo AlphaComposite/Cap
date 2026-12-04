@@ -991,7 +991,8 @@ class OriginApp:
             if hold is not None:
                 hold.finish()
         with self._download_lock:
-            ready = origin is not None and _download_ready(origin)
+            # ponytail: first verification still hashes under this lock; upgrade to verification outside the lock.
+            ready = origin is not None and _download_ready(origin, verify_hash=False)
             job = self._downloads.get(revision_id)
             if ready and (job is None or job.thread is None or not job.thread.is_alive()):
                 self._downloads.pop(revision_id, None)
