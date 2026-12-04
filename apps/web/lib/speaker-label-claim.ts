@@ -148,7 +148,7 @@ function speakerLabelSelection() {
 }
 
 export function isSpeakerLabelCompletedSource(source: {
-	sourceType?: string | null;
+	sourceType?: unknown;
 	liveTranscript?: unknown;
 	edited?: unknown;
 }): boolean {

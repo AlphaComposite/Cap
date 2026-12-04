@@ -121,10 +121,10 @@ it("rejects loader sources the cutoff predicate would also reject", async () => 
 	const source = {
 		...claim,
 		sourceKey: `private/source/${claim.videoId}/original`,
-		sourceType: "webMP4",
+		sourceType: "webMP4" as unknown,
 		transcriptionStatus: null,
-		liveTranscript: null,
-		edited: 0,
+		liveTranscript: null as unknown,
+		edited: 0 as unknown,
 		uploadPhase: null,
 	};
 	const load = (row: typeof source) =>
