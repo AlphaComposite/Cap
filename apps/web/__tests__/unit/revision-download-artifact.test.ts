@@ -24,6 +24,7 @@ import {
 	downloadRange,
 	hlsArtifactNames,
 	persistRevisionDownload,
+	persistRevisionHls,
 	readDurableHlsArtifact,
 	streamDurableDownload,
 	verifiedDownloadReceipt,
@@ -474,6 +475,93 @@ describe("immutable verified edited artifacts", () => {
 });
 
 describe("exact durable HLS", () => {
+	function persistChapters(
+		document: unknown,
+		chapters: { title: string; start: number }[],
+	) {
+		const backend = store();
+		const artifacts = new Map([
+			[
+				"playlist.m3u8",
+				Buffer.from(
+					'#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\nseg/0.m4s\n#EXT-X-ENDLIST\n',
+				),
+			],
+			["init.mp4", fixture],
+			["seg/0.m4s", fixture],
+			["captions.vtt", Buffer.from("WEBVTT\n")],
+			["chapters.json", Buffer.from(JSON.stringify(document))],
+			["thumbnail.jpg", fixture],
+		]);
+		const result = persistRevisionHls(
+			{
+				identity,
+				origin: {
+					...origin(),
+					streamArtifact: async ({ name, ...request }) => {
+						const bytes = artifacts.get(name);
+						const stream = bytes && origin(bytes).streamDownload;
+						if (!stream) throw new Error("Missing fixture stream");
+						return stream(request);
+					},
+				},
+				signal: AbortSignal.timeout(5000),
+				bucket: "private",
+				client: backend.client,
+				includeHls: { captionsVtt: "WEBVTT\n", chapters, thumbnailSha256: "" },
+			},
+			namespace,
+		);
+		return { backend, result };
+	}
+
+	it.each([null, 42, true, false, "text", [], [{ title: "Origin", start: 0 }]])(
+		"rejects a non-object chapters document %j before chapters upload",
+		async (document) => {
+			const { backend, result } = persistChapters(document, []);
+			await expect(result).rejects.toThrow("HlsChaptersInvalid");
+			expect(
+				backend.commands.filter(
+					(command) => command instanceof PutObjectCommand,
+				),
+			).toHaveLength(4);
+			expect(backend.versions.size).toBe(4);
+		},
+	);
+
+	it.each([0, 1])(
+		"enforces the origin side limit on rewritten chapter bytes, excess=%i",
+		async (excess) => {
+			const limit = 4 * 1024 * 1024;
+			const chapters = [{ title: "Regenerated — intro", start: 0 }];
+			const padding = "x".repeat(
+				limit +
+					excess -
+					Buffer.byteLength(JSON.stringify({ padding: "", chapters })),
+			);
+			const document = { padding, chapters: [] };
+			expect(Buffer.byteLength(JSON.stringify(document))).toBeLessThanOrEqual(
+				limit,
+			);
+			const { backend, result } = persistChapters(document, chapters);
+			if (excess) {
+				await expect(result).rejects.toThrow("HlsChaptersTooLarge");
+				expect(
+					backend.commands.filter(
+						(command) => command instanceof PutObjectCommand,
+					),
+				).toHaveLength(4);
+				expect(backend.versions.size).toBe(4);
+			} else {
+				const member = (await result).artifacts["chapters.json"];
+				expect(member?.size).toBe(limit);
+				expect(backend.versions.get(member?.key ?? "")).toEqual(
+					Buffer.from(JSON.stringify({ ...document, chapters })),
+				);
+			}
+		},
+	);
+
 	it.each(["chapters.json", "captions.vtt", "thumbnail.jpg"])(
 		"persists snapshot chapters but rejects other side artifact changes: %s",
 		async (changed) => {

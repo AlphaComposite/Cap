@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { Storage } from "@cap/web-backend";
 import { Video } from "@cap/web-domain";
 import { Effect } from "effect";
@@ -202,16 +203,16 @@ describe("revision download action", () => {
 });
 
 describe("revision download job plan", () => {
-	it("logs only identifier messages for generic errors, preserving named classes", () => {
-		expect(downloadFailureClass(new Error("HlsChaptersChanged"))).toBe(
-			"HlsChaptersChanged",
+	it("logs only controlled messages for generic errors, preserving named classes", () => {
+		expect(downloadFailureClass(new Error("HlsChaptersInvalid"))).toBe(
+			"HlsChaptersInvalid",
 		);
 		for (const message of [
 			"",
 			"https://origin.test/private?token=secret",
 			"upload failed with private details",
 			"123Invalid",
-			"HlsChaptersChanged\n",
+			"HlsChaptersInvalid\n",
 		]) {
 			expect(downloadFailureClass(new Error(message))).toBe("Error");
 		}
@@ -220,12 +221,56 @@ describe("revision download job plan", () => {
 		).toBe("TypeError");
 		expect(
 			downloadFailureClass(
-				Object.assign(new Error("HlsChaptersChanged"), { name: "unsafe name" }),
+				Object.assign(new Error("HlsChaptersInvalid"), { name: "unsafe name" }),
 			),
 		).toBe("Error");
-		expect(downloadFailureClass({ message: "HlsChaptersChanged" })).toBe(
+		expect(downloadFailureClass({ message: "HlsChaptersInvalid" })).toBe(
 			"Error",
 		);
+	});
+	it("does not log unknown identifier-shaped messages", () => {
+		expect(downloadFailureClass(new Error("SyntheticPrivateToken"))).toBe(
+			"Error",
+		);
+	});
+	it.each([
+		null,
+		true,
+		["HlsChaptersInvalid"],
+		{ toString: () => "HlsChaptersInvalid", detail: "private details" },
+	])("does not coerce a non-string error message %j", (message) => {
+		expect(downloadFailureClass(Object.assign(new Error(), { message }))).toBe(
+			"Error",
+		);
+	});
+	it.each([null, true, ["TypeError"], { toString: () => "TypeError" }])(
+		"does not coerce a non-string error name %j",
+		(name) => {
+			expect(downloadFailureClass(Object.assign(new Error(), { name }))).toBe(
+				"Error",
+			);
+		},
+	);
+	it("includes every download/HLS identifier error in the controlled message set", () => {
+		for (const file of [
+			"revision-download-artifact.ts",
+			"revision-download-job.ts",
+		]) {
+			const source = readFileSync(
+				new URL(`../../lib/${file}`, import.meta.url),
+				"utf8",
+			);
+			const labels = [
+				...source.matchAll(/new Error\("([A-Za-z_][A-Za-z0-9_]*)"\)/g),
+			];
+			expect(labels.length).toBeGreaterThan(0);
+			for (const [, label] of labels) {
+				expect(
+					downloadFailureClass(new Error(label)),
+					`${file}: ${label}`,
+				).toBe(label);
+			}
+		}
 	});
 	it("retries a building origin without counting a failure, then yields", () => {
 		const building = planDownloadAttempt({
