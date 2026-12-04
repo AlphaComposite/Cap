@@ -129,13 +129,14 @@ const DOWNLOAD_FAILURE_MESSAGES = new Set([
 export function downloadFailureClass(error: unknown): string {
 	const name = error instanceof Error ? error.name : "Error";
 	const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
+	// Read once: the value returned is the value that was checked.
+	const message: unknown = error instanceof Error ? error.message : undefined;
 	if (
 		name === "Error" &&
-		error instanceof Error &&
-		typeof error.message === "string" &&
-		DOWNLOAD_FAILURE_MESSAGES.has(error.message)
+		typeof message === "string" &&
+		DOWNLOAD_FAILURE_MESSAGES.has(message)
 	)
-		return error.message;
+		return message;
 	return typeof name === "string" && identifier.test(name) ? name : "Error";
 }
 

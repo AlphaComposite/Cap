@@ -272,6 +272,14 @@ describe("revision download job plan", () => {
 			}
 		}
 	});
+	it("returns the message it checked when the accessor changes", () => {
+		const values = ["HlsCaptionsChanged", "private-token", "private-token"];
+		const error = new Error("x");
+		Object.defineProperty(error, "message", {
+			get: () => values.shift(),
+		});
+		expect(downloadFailureClass(error)).toBe("HlsCaptionsChanged");
+	});
 	it("retries a building origin without counting a failure, then yields", () => {
 		const building = planDownloadAttempt({
 			current: false,
