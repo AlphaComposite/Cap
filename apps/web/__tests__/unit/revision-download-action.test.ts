@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	DOWNLOAD_MAX_FAILURES,
 	DOWNLOAD_MAX_POLLS,
+	downloadFailureClass,
 	planDownloadAttempt,
 } from "@/lib/revision-download-job";
 
@@ -201,6 +202,31 @@ describe("revision download action", () => {
 });
 
 describe("revision download job plan", () => {
+	it("logs only identifier messages for generic errors, preserving named classes", () => {
+		expect(downloadFailureClass(new Error("HlsChaptersChanged"))).toBe(
+			"HlsChaptersChanged",
+		);
+		for (const message of [
+			"",
+			"https://origin.test/private?token=secret",
+			"upload failed with private details",
+			"123Invalid",
+			"HlsChaptersChanged\n",
+		]) {
+			expect(downloadFailureClass(new Error(message))).toBe("Error");
+		}
+		expect(
+			downloadFailureClass(new TypeError("https://origin.test/private")),
+		).toBe("TypeError");
+		expect(
+			downloadFailureClass(
+				Object.assign(new Error("HlsChaptersChanged"), { name: "unsafe name" }),
+			),
+		).toBe("Error");
+		expect(downloadFailureClass({ message: "HlsChaptersChanged" })).toBe(
+			"Error",
+		);
+	});
 	it("retries a building origin without counting a failure, then yields", () => {
 		const building = planDownloadAttempt({
 			current: false,

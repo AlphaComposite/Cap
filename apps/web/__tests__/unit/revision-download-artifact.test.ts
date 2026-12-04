@@ -474,6 +474,93 @@ describe("immutable verified edited artifacts", () => {
 });
 
 describe("exact durable HLS", () => {
+	it.each(["chapters.json", "captions.vtt", "thumbnail.jpg"])(
+		"persists snapshot chapters but rejects other side artifact changes: %s",
+		async (changed) => {
+			const backend = store();
+			const source = origin();
+			const document = {
+				chapters: [{ title: "Projected", start: 0.3 }],
+				durationSeconds: 3,
+				metadata: { clock: "output-time" },
+			};
+			const artifacts = new Map([
+				[
+					"playlist.m3u8",
+					Buffer.from(
+						'#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\nseg/0.m4s\n#EXT-X-ENDLIST\n',
+					),
+				],
+				["init.mp4", fixture],
+				["seg/0.m4s", fixture],
+				["captions.vtt", Buffer.from("WEBVTT\n")],
+				["chapters.json", Buffer.from(JSON.stringify(document))],
+				["thumbnail.jpg", fixture],
+			]);
+			const snapshot = {
+				captionsVtt:
+					changed === "captions.vtt" ? "WEBVTT\nchanged" : "WEBVTT\n",
+				chapters: [
+					{ title: "Regenerated — intro", start: 0 },
+					{ title: "Next", start: 1.5 },
+				],
+				thumbnailSha256: createHash("sha256")
+					.update(changed === "thumbnail.jpg" ? "changed" : fixture)
+					.digest("hex"),
+			};
+			if (changed !== "chapters.json")
+				artifacts.set(
+					"chapters.json",
+					Buffer.from(
+						JSON.stringify({ ...document, chapters: snapshot.chapters }),
+					),
+				);
+			const result = persistRevisionDownload({
+				identity,
+				origin: {
+					...source,
+					streamArtifact: async ({ name, ...request }) => {
+						const bytes = artifacts.get(name);
+						const stream = bytes && origin(bytes).streamDownload;
+						if (!stream) throw new Error("Missing fixture stream");
+						return stream(request);
+					},
+				},
+				signal: AbortSignal.timeout(5000),
+				bucket: "private",
+				client: backend.client,
+				includeHls: snapshot,
+			});
+			if (changed !== "chapters.json") {
+				await expect(result).rejects.toThrow(
+					changed === "captions.vtt"
+						? "HlsCaptionsChanged"
+						: "HlsThumbnailChanged",
+				);
+				return;
+			}
+			const actual = await result;
+			expect(verifiedHlsReceipt(actual, identity, snapshot)).toBe(true);
+			const member = actual.hls?.artifacts["chapters.json"];
+			if (!member) throw new Error("Missing chapters receipt");
+			const expected = Buffer.from(
+				JSON.stringify({ ...document, chapters: snapshot.chapters }),
+			);
+			expect(member.namespace).toBe(namespace);
+			expect(member.size).toBe(expected.length);
+			expect(member.sha256).toBe(
+				createHash("sha256").update(expected).digest("hex"),
+			);
+			expect(backend.versions.get(member.key)).toEqual(expected);
+			await expect(
+				readDurableHlsArtifact(
+					member,
+					AbortSignal.timeout(5000),
+					backend.client,
+				),
+			).resolves.toEqual(expected);
+		},
+	);
 	it("persists every exact playlist member and side artifact without changing its namespace", async () => {
 		const backend = store();
 		const source = origin();
