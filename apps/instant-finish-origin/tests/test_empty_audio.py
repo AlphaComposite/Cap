@@ -104,7 +104,7 @@ class EmptyAudioMediaTests(unittest.TestCase):
     def decode(self, path):
         result = subprocess.run([
             "ffmpeg", "-v", "error", "-xerror", "-nostdin", "-i", str(path),
-            "-fps_mode", "passthrough", "-enc_time_base", "demux", "-f", "null", "-",
+            "-fps_mode", "passthrough", "-enc_time_base", "-1", "-f", "null", "-",
         ], capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertEqual(result.stderr, b"")
@@ -161,10 +161,14 @@ class EmptyAudioMediaTests(unittest.TestCase):
             app = server.OriginApp(store, LocalObjectStore(root), origin.cache_root, b"g" * 32, b"s" * 32)
             path = "/internal/revisions/revempty01/artifact/seg/2.m4s"
             headers = {"x-cap-origin-service": service_auth.sign_request(b"s" * 32, "GET", path)}
+            origin._unlink_bound(origin.segment_path(2))
+            origin._segment_bytes.pop(2)
             with patch.object(app, "_origin_for", return_value=origin):
                 response = app.handle("GET", path, headers)
             self.assertEqual(response[0], 200, response[1])
             self.assertEqual(response[1], bodies[2])
+            self.assertEqual(response[3]["X-Cap-Namespace"], origin.namespace)
+            self.assertIn(b"#EXTINF:0.008333333333,\nseg/2.m4s", origin.playlist)
             slot = lib_origin.EncodeSlot("vidempty01", "download:empty", "revempty01")
             try:
                 server.remux_download(origin, slot)
@@ -179,10 +183,18 @@ class EmptyAudioMediaTests(unittest.TestCase):
             self.assertEqual(int(video["nb_frames"]), sum(len(s.frames) for s in origin.segments))
             self.assertAlmostEqual(float(video["duration"]), video_end / origin.profile.timescale, places=5)
             self.assertLessEqual(abs(float(video["duration"]) - float(audio["duration"])), lib_audio.FRAME / lib_audio.SR)
-            ready = server._download_ready(origin, verify_hash=True)
-            self.assertIsNotNone(ready)
-            if ready is not None:
-                ready.close()
+            packets = []
+            for path in (joined, download):
+                packets.append(json.loads(subprocess.check_output([
+                    "ffprobe", "-v", "error", "-show_packets", "-show_data_hash", "sha256",
+                    "-show_entries", "packet=codec_type,pts,dts,data_hash", "-of", "json", str(path),
+                ], timeout=30))["packets"])
+            for kind in ("video", "audio"):
+                tracks = [[p for p in rows if p["codec_type"] == kind] for rows in packets]
+                self.assertEqual(tracks[0], tracks[1])
+                expected_count = sum(len(s.frames) for s in origin.segments) if kind == "video" else origin.timeline.samples // lib_audio.FRAME + 1
+                self.assertEqual(len(tracks[0]), expected_count)
+            self.assertTrue(server._download_ready(origin, verify_hash=True))
 
 
 if __name__ == "__main__":

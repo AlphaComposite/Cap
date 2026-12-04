@@ -345,6 +345,12 @@ def remux_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlot, curre
                     del segment
                 _yield_to_playback(origin, slot, current)
             os.chmod(tmp_in, 0o600)
+            tail_timing = []
+            if any(j0 == j1 for j0, j1 in getattr(origin, "audio_grid", ())):
+                last_packet = sum(len(segment.frames) for segment in origin.segments) - 1
+                last_duration = origin.segments[-1].frames[-1].dur
+                # FFmpeg 5 reports a guessed final packet duration, not the rewritten trun duration.
+                tail_timing = ["-bsf:v", f"setts=duration='if(eq(N,{last_packet}),{last_duration},DURATION)'"]
             result = limits.run_cmd(
                 [
                     "ffmpeg",
@@ -357,6 +363,7 @@ def remux_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlot, curre
                     str(tmp_in),
                     "-c",
                     "copy",
+                    *tail_timing,
                     "-movflags",
                     "+faststart",
                     str(tmp_out),
