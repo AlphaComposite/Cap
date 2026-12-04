@@ -236,8 +236,11 @@ async function signedFetch(
 	method: "GET" | "HEAD" | "POST",
 	body = "",
 	signal?: AbortSignal,
+	withDeadline = true,
 ) {
-	const deadline = AbortSignal.timeout(45 * 60 * 1000);
+	const deadline = withDeadline
+		? AbortSignal.timeout(45 * 60 * 1000)
+		: undefined;
 	return originFetch(`${originBaseUrl()}${path}`, {
 		method,
 		headers: signedHeaders(method, path, body),
@@ -245,7 +248,10 @@ async function signedFetch(
 		dispatcher: originDispatcher,
 		// Bun's bare undici uses native fetch; its 300s timer ignores the Agent.
 		...(process.versions.bun ? { timeout: false as const } : {}),
-		signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+		signal:
+			signal && deadline
+				? AbortSignal.any([signal, deadline])
+				: (signal ?? deadline),
 	});
 }
 
@@ -346,7 +352,7 @@ export function httpOriginClient(signal?: AbortSignal): OriginClient {
 		},
 		async streamDownload(input) {
 			const path = `/internal/revisions/${input.revisionId}/download`;
-			const response = await signedFetch(path, "GET", "", input.signal);
+			const response = await signedFetch(path, "GET", "", input.signal, false);
 			return {
 				status: response.status,
 				headers: new Headers([...response.headers]),

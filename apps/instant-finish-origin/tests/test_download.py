@@ -318,7 +318,9 @@ class DownloadTests(unittest.TestCase):
         self._prepare_source(f"owner/{VIDEO}/source/original.mp4")
         self._prepare_revision()
         payload = bytes(range(256)) * 16
-        (self._namespace() / "download.mp4").write_bytes(payload)
+        dest = self._namespace() / "download.mp4"
+        dest.write_bytes(payload)
+        lib_origin.sidecar_path(dest).write_text(json.dumps({"namespace": "/".join(dest.relative_to(self.cache / "ns").parts[:-1]), "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}))
         token = grant_mod.mint(GRANT, claims(artifact="download"))
         path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
         cases = [
@@ -352,20 +354,20 @@ class DownloadTests(unittest.TestCase):
         pattern = bytes(range(256)) * 64
         payload = (pattern * ((size // len(pattern)) + 1))[:size]
         dest.write_bytes(payload)
+        lib_origin.sidecar_path(dest).write_text(json.dumps({"namespace": "/".join(dest.relative_to(self.cache / "ns").parts[:-1]), "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}))
         token = grant_mod.mint(GRANT, claims(artifact="download"))
         playback = grant_mod.mint(GRANT, claims())
         path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
         refused = self._req(f"/media/{VIDEO}/r/{REV}/download.mp4?t={playback}")
         self.assertEqual(refused[0], 403, refused[2])
         self.assertEqual(refused[2], b"forbidden")
+        self.assertEqual(self._req(path, method="HEAD")[0], 200)
         opens: list[str] = []
         reads: list[int] = []
-        real_open = Path.open
+        real_fdopen = server.os.fdopen
 
-        def tracing_open(file_path, *args, **kwargs):
-            handle = real_open(file_path, *args, **kwargs)
-            if file_path.name != "download.mp4":
-                return handle
+        def tracing_fdopen(fd, *args, **kwargs):
+            handle = real_fdopen(fd, *args, **kwargs)
             opens.append("open")
             real_read = handle.read
 
@@ -376,12 +378,12 @@ class DownloadTests(unittest.TestCase):
             handle.read = read
             return handle
 
-        with patch.object(Path, "open", tracing_open):
+        with patch("server.os.fdopen", tracing_fdopen):
             head = self._req(path, method="HEAD")
             self.assertEqual(head[0], 200, head[2])
             self.assertEqual(head[2], b"")
             self.assertEqual(head[1].get("Content-Length", head[1].get("content-length")), str(size))
-            self.assertEqual(opens, [])
+            self.assertEqual(opens, ["open"])
             self.assertEqual(reads, [])
             status, headers, body = self._req(path)
             self.assertEqual(status, 200, body[:40])

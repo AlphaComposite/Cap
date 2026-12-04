@@ -100,6 +100,7 @@ function store(
 		putFails?: boolean;
 		fullRange?: boolean;
 		bodyTruncate?: boolean;
+		uploadError?: (command: PutObjectCommand | UploadPartCommand) => unknown;
 	} = {},
 ) {
 	const versions = new Map<string, Buffer>();
@@ -107,6 +108,13 @@ function store(
 	const commands: unknown[] = [];
 	const send = vi.fn(async (command: unknown) => {
 		commands.push(command);
+		if (
+			command instanceof PutObjectCommand ||
+			command instanceof UploadPartCommand
+		) {
+			const error = options.uploadError?.(command);
+			if (error) throw error;
+		}
 		if (command instanceof CreateMultipartUploadCommand)
 			return { UploadId: "upload-1" };
 		if (command instanceof UploadPartCommand) {
@@ -121,9 +129,12 @@ function store(
 			if (options.putFails) throw new Error("PUT failed");
 			const uploaded: Buffer[] = [];
 			if (command instanceof PutObjectCommand) {
-				expect(command.input.Body).toBeInstanceOf(Readable);
-				for await (const chunk of command.input.Body as Readable)
-					uploaded.push(Buffer.from(chunk));
+				if (Buffer.isBuffer(command.input.Body))
+					uploaded.push(command.input.Body);
+				else {
+					for await (const chunk of command.input.Body as Readable)
+						uploaded.push(Buffer.from(chunk));
+				}
 			}
 			const bytes = Buffer.concat(
 				command instanceof PutObjectCommand ? uploaded : parts,
@@ -184,6 +195,196 @@ async function persist(backend = store(), source = origin()) {
 }
 
 describe("immutable verified edited artifacts", () => {
+	it.each([
+		{ name: "InternalError", $metadata: { httpStatusCode: 500 } },
+		{ name: "ServiceUnavailable" },
+		{ name: "UnknownError", $metadata: { httpStatusCode: 502 } },
+		{ code: "ECONNRESET" },
+		{ name: "AbortError" },
+		{ cause: { code: "ECONNRESET" } },
+	])("retries only the failed multipart buffer after %j", async (failure) => {
+		const bytes = Buffer.alloc(8 * 1024 * 1024 + 123, 7);
+		let failed = false;
+		const backend = store({
+			uploadError: (command) => {
+				if (
+					command instanceof UploadPartCommand &&
+					command.input.PartNumber === 2 &&
+					!failed
+				) {
+					failed = true;
+					return failure;
+				}
+			},
+		});
+		const result = await persist(backend, origin(bytes));
+		expect(result.sha256).toBe(
+			createHash("sha256").update(bytes).digest("hex"),
+		);
+		const uploads = backend.commands.filter(
+			(command) => command instanceof UploadPartCommand,
+		);
+		expect(uploads.map((command) => command.input.PartNumber)).toEqual([
+			1, 2, 2,
+		]);
+		expect(uploads[1]?.input.Body).toBe(uploads[2]?.input.Body);
+		expect(
+			backend.commands.filter(
+				(command) => command instanceof CreateMultipartUploadCommand,
+			),
+		).toHaveLength(1);
+		expect(
+			backend.commands.some(
+				(command) => command instanceof AbortMultipartUploadCommand,
+			),
+		).toBe(false);
+	});
+	it("replays a bounded small PUT buffer after transient failure", async () => {
+		let failed = false;
+		const backend = store({
+			uploadError: () => {
+				if (!failed) {
+					failed = true;
+					return { name: "InternalError" };
+				}
+			},
+		});
+		await persist(backend);
+		const puts = backend.commands.filter(
+			(command) => command instanceof PutObjectCommand,
+		);
+		expect(puts).toHaveLength(2);
+		expect(Buffer.isBuffer(puts[0]?.input.Body)).toBe(true);
+		expect(puts[0]?.input.Body).toBe(puts[1]?.input.Body);
+	});
+	it.each([408, 429])(
+		"retries HTTP %s despite an unknown error name",
+		async (status) => {
+			let attempts = 0;
+			const backend = store({
+				uploadError: () =>
+					++attempts === 1
+						? { name: "SomethingElse", $metadata: { httpStatusCode: status } }
+						: undefined,
+			});
+			expect((await persist(backend)).validation).toBe("verified");
+			expect(
+				backend.commands.filter(
+					(command) => command instanceof PutObjectCommand,
+				),
+			).toHaveLength(2);
+		},
+	);
+	it.each(["AccessDenied", "InvalidPart"])(
+		"does not retry permanent %s and aborts multipart",
+		async (name) => {
+			let attempts = 0;
+			const backend = store({
+				uploadError: () =>
+					++attempts === 1
+						? { name: "InternalError" }
+						: { name, $metadata: { httpStatusCode: 403 } },
+			});
+			await expect(
+				persist(backend, origin(Buffer.alloc(8 * 1024 * 1024 + 1))),
+			).rejects.toEqual({ name, $metadata: { httpStatusCode: 403 } });
+			expect(
+				backend.commands.filter(
+					(command) => command instanceof UploadPartCommand,
+				),
+			).toHaveLength(2);
+			expect(
+				backend.commands.filter(
+					(command) => command instanceof AbortMultipartUploadCommand,
+				),
+			).toHaveLength(1);
+		},
+	);
+	it.each([
+		{ name: "AbortError", $metadata: { httpStatusCode: 400 } },
+		{ name: "TimeoutError", $metadata: { httpStatusCode: 403 } },
+		{ name: "InternalError", $metadata: { httpStatusCode: 400 } },
+		{ name: "ServiceUnavailable", $metadata: { httpStatusCode: 403 } },
+		{
+			$metadata: { httpStatusCode: 403 },
+			cause: { code: "ECONNRESET" },
+		},
+	])("does not retry a permanent HTTP status despite %j", async (failure) => {
+		const backend = store({ uploadError: () => failure });
+		await expect(persist(backend)).rejects.toEqual(failure);
+		expect(
+			backend.commands.filter((command) => command instanceof PutObjectCommand),
+		).toHaveLength(1);
+	});
+	it("never retries our own cancellation even when storage reports a transient abort", async () => {
+		const controller = new AbortController();
+		let attempts = 0;
+		const backend = store({
+			uploadError: () => {
+				if (++attempts === 1) return { name: "InternalError" };
+				controller.abort(new Error("owner cancelled"));
+				return { name: "AbortError" };
+			},
+		});
+		await expect(
+			persistRevisionDownload({
+				identity,
+				origin: origin(Buffer.alloc(8 * 1024 * 1024 + 1)),
+				signal: controller.signal,
+				bucket: "private",
+				client: backend.client,
+			}),
+		).rejects.toThrow();
+		expect(
+			backend.commands.filter(
+				(command) => command instanceof UploadPartCommand,
+			),
+		).toHaveLength(2);
+		expect(
+			backend.commands.filter(
+				(command) => command instanceof AbortMultipartUploadCommand,
+			),
+		).toHaveLength(1);
+	});
+	it("bounds transient retries and aborts the upload after exhaustion", async () => {
+		const failure = { name: "ServiceUnavailable" };
+		const backend = store({ uploadError: () => failure });
+		await expect(
+			persist(backend, origin(Buffer.alloc(8 * 1024 * 1024 + 1))),
+		).rejects.toEqual(failure);
+		expect(
+			backend.commands.filter(
+				(command) => command instanceof UploadPartCommand,
+			),
+		).toHaveLength(4);
+		expect(
+			backend.commands.filter(
+				(command) => command instanceof AbortMultipartUploadCommand,
+			),
+		).toHaveLength(1);
+	});
+	it("cancels during backoff without another storage attempt", async () => {
+		const controller = new AbortController();
+		const backend = store({
+			uploadError: () => {
+				setTimeout(() => controller.abort(new Error("owner cancelled")), 10);
+				return { name: "InternalError" };
+			},
+		});
+		await expect(
+			persistRevisionDownload({
+				identity,
+				origin: origin(),
+				signal: controller.signal,
+				bucket: "private",
+				client: backend.client,
+			}),
+		).rejects.toThrow();
+		expect(controller.signal.aborted).toBe(true);
+		expect(
+			backend.commands.filter((command) => command instanceof PutObjectCommand),
+		).toHaveLength(1);
+	});
 	it("uploads bytes and independently hashes a full exact-version GET", async () => {
 		const backend = store();
 		const actual = await persist(backend);

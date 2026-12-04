@@ -50,6 +50,7 @@ class RevisionCompatibilityTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
         identity = lib_origin.encoder_identity(self.profile)
+        identity["jit_args"][identity["jit_args"].index("-crf") + 1] = "18"
         identity["segment_plan"] = 2
         self.encoder = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         content = {"encoder": self.encoder, "mapping": 1, "segment_plan": 2, "source_sha256": "c" * 64, "spec": lib_origin.canonical_spec(RANGES).decode()}
@@ -61,7 +62,9 @@ class RevisionCompatibilityTests(unittest.TestCase):
         self.bind(self.legacy_cache / "init.mp4", self.init, "init", None)
         self.bind(self.legacy_cache / "seg/0.m4s", b"v2-seg0", "seg", 0)
         self.bind(self.legacy_cache / "seg/2.m4s", b"v2-seg2", "seg", 2)
-        self.legacy_cache.joinpath("download.mp4").write_bytes(b"v2-download")
+        download = self.legacy_cache / "download.mp4"
+        download.write_bytes(b"v2-download")
+        lib_origin.sidecar_path(download).write_text(json.dumps({"namespace": self.namespace, "size": download.stat().st_size, "sha256": hashlib.sha256(download.read_bytes()).hexdigest()}))
         record = {"audio": "b" * 64, "encoder": self.encoder, "mezz": "a" * 64, "namespace": self.namespace, "rev": self.content_hash, "segment_plan": 2, "source": "c" * 64, "source_kind": "mezzanine"}
         self.bind(self.legacy_cache / "namespace.json", (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode(), "namespace", None)
         self.namespace_before = self.legacy_cache.joinpath("namespace.json").read_bytes()
@@ -96,6 +99,7 @@ class RevisionCompatibilityTests(unittest.TestCase):
         import numpy as np
         import av
         identity = lib_origin.encoder_identity(self.profile)
+        identity["jit_args"][identity["jit_args"].index("-crf") + 1] = "18"
         identity["segment_plan"] = 2
         args = identity["jit_args"]
         args[args.index("-threads") + 1] = "4"
@@ -108,7 +112,7 @@ class RevisionCompatibilityTests(unittest.TestCase):
         for path in old_cache.rglob("*.bind.json"):
             bind = json.loads(path.read_text())
             bind.update(encoder=encoder, rev=rev, namespace=namespace)
-            if bind["artifact"] == "namespace":
+            if bind.get("artifact") == "namespace":
                 record = json.loads(old_cache.joinpath("namespace.json").read_text())
                 record.update(encoder=encoder, rev=rev, namespace=namespace)
                 data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
@@ -126,10 +130,28 @@ class RevisionCompatibilityTests(unittest.TestCase):
         frame = av.VideoFrame.from_ndarray(np.zeros((180, 320, 3), dtype=np.uint8), format="rgb24").reformat(format="yuv420p")
         with patch("lib_origin.jit_options", wraps=lib_origin.jit_options) as options:
             lib_origin._encode_pyav([frame], self.root / "cold-four-threads.mp4", origin.profile)
-            self.assertEqual(options.call_args.args, ("4",))
+            self.assertEqual(options.call_args.args, ("4", "18"))
         self.assertEqual(old_cache.joinpath("namespace.json").read_bytes(), before)
         self.assertEqual(server._namespace(self.cache, REV), rev)
         self.assertEqual(lib_origin.jit_options()["threads"], "2")
+
+    def test_crf23_two_thread_revision_survives_current_four_cpu_bound(self):
+        profile = lib_origin.Profile(1000, 320, 180, "2")
+        encoder = lib_origin.encoder_config_hash(profile)
+        rev = lib_origin.revision_content_hash(RANGES, "c" * 64, encoder)
+        with patch("lib_origin.encoder_threads", return_value="4"):
+            fresh = lib_origin.Origin(self.mezz, self.audio, self.cache, RANGES, "c" * 64)
+            self.assertIsNone(fresh.profile.encoder_thread_count)
+            self.assertEqual(fresh.profile.crf, "23")
+            args = lib_origin.jit_args(fresh.profile)
+            self.assertEqual(args[args.index("-threads") + 1], "4")
+            self.assertNotEqual(fresh.rev, rev)
+            restored = lib_origin.Origin(self.mezz, self.audio, self.cache, RANGES, "c" * 64, expected_rev=rev)
+            self.assertEqual(restored.rev, rev)
+            self.assertEqual(restored.encoder_hash, encoder)
+            self.assertEqual(restored.profile, profile)
+            with self.assertRaisesRegex(lib_origin.CacheIntegrityError, "intent mismatch"):
+                lib_origin.Origin(self.mezz, self.audio, self.cache, RANGES, "c" * 64, expected_rev="d" * 64)
 
     def test_v2_without_keyframes_retains_historical_whole_prefix(self):
         self.keys.clear()
@@ -148,6 +170,7 @@ class RevisionCompatibilityTests(unittest.TestCase):
         attested = json.loads(payload)
         self.assertEqual(attested["segmentPlanVersion"], 3)
         fresh = self.app._origin_for(VIDEO, SOURCE, RANGES)
+        self.assertEqual(lib_origin.jit_args(fresh.profile)[lib_origin.jit_args(fresh.profile).index("-crf") + 1], "23")
         self.assertIs(self.app._origin_for(VIDEO, SOURCE, RANGES, revision_id=fresh_rev), fresh)
         self.assertEqual(fresh.segments[0].duration_ticks, 500)
         self.assertNotEqual(fresh.encoder_hash, self.encoder)
@@ -166,7 +189,10 @@ class RevisionCompatibilityTests(unittest.TestCase):
         status, body, _, _ = self.app._internal_artifact(match)
         self.assertEqual(status, 200, body)
         self.assertIn(b"#EXTINF:1.0,", body)
-        self.assertEqual(self.app._download_media_path(self.snap), self.legacy_cache / "download.mp4")
+        body = self.app._open_download_media(self.snap)
+        assert body is not None
+        self.assertEqual(body.path, self.legacy_cache / "download.mp4")
+        body.close()
 
     def test_download_request_and_worker_select_persisted_v2(self):
         with patch("server.remux_download"):
@@ -180,6 +206,47 @@ class RevisionCompatibilityTests(unittest.TestCase):
         self.assertFalse(job.failed)
         self.assertEqual(captured[0].namespace, self.namespace)
         self.assertEqual(captured[0].segments[0].duration_ticks, 1000)
+
+    def test_crf18_v3_thread_variants_do_not_alias_new_prepares(self):
+        import av
+        import numpy as np
+        for threads in ("2", "4"):
+            with self.subTest(threads=threads):
+                identity = lib_origin.encoder_identity(self.profile)
+                args = identity["jit_args"]
+                args[args.index("-crf") + 1] = "18"
+                args[args.index("-threads") + 1] = threads
+                encoder = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                rev = lib_origin.revision_content_hash(RANGES, "c" * 64, encoder)
+                revision_id = f"compatv3thread{threads}"
+                self.store.put_revision(RevisionRow(revision_id, VIDEO, "pendinghash", SOURCE, 2, "READY"))
+                server._write_namespace(self.cache, revision_id, rev)
+                legacy = self.app._origin_for(VIDEO, SOURCE, RANGES, revision_id=revision_id)
+                self.assertEqual(legacy.rev, rev)
+                self.assertEqual(legacy.encoder_hash, encoder)
+                self.assertEqual(lib_origin.jit_args(legacy.profile), args)
+                frame = av.VideoFrame.from_ndarray(np.zeros((180, 320, 3), dtype=np.uint8), format="rgb24").reformat(format="yuv420p")
+                with patch("lib_origin.jit_options", wraps=lib_origin.jit_options) as options:
+                    lib_origin._encode_pyav([frame], self.root / f"cold-crf18-{threads}.mp4", legacy.profile)
+                    self.assertEqual(options.call_args.args[1], "18")
+                fresh = self.app._origin_for(VIDEO, SOURCE, RANGES)
+                self.assertNotEqual(fresh.rev, legacy.rev)
+                self.assertEqual(lib_origin.jit_args(fresh.profile)[args.index("-crf") + 1], "23")
+                self.assertIs(self.app._origin_for(VIDEO, SOURCE, RANGES, revision_id=revision_id), legacy)
+                body = json.dumps({"videoId": VIDEO, "sourceId": SOURCE, "keepRanges": RANGES}).encode()
+                with patch.object(lib_origin.Origin, "ensure_init", return_value=b"init"), patch.object(lib_origin.Origin, "ensure", return_value=b"seg0"), patch("server._decode_check", return_value=2), patch("server.schedule_thumbnail"):
+                    status, payload, _, _ = self.app._prepare_revision(revision_id, {"_body": body})
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(json.loads(payload)["encoderHash"], encoder)
+                self.assertEqual(server._namespace(self.cache, revision_id), rev)
+
+    def test_reprepare_persisted_v2_keeps_encoder_and_segment_attestation(self):
+        body = json.dumps({"videoId": VIDEO, "sourceId": SOURCE, "keepRanges": RANGES}).encode()
+        with patch.object(lib_origin.Origin, "ensure_init", return_value=b"init"), patch.object(lib_origin.Origin, "ensure", return_value=b"seg0"), patch("server._decode_check", return_value=2), patch("server.schedule_thumbnail"):
+            status, payload, _, _ = self.app._prepare_revision(REV, {"_body": body})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(json.loads(payload)["encoderHash"], self.encoder)
+        self.assertEqual(json.loads(payload)["segmentPlanVersion"], 2)
 
     def test_existing_revision_namespace_cannot_be_relabelled(self):
         with self.assertRaises(lib_origin.CacheIntegrityError):
