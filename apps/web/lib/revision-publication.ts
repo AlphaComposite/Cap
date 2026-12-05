@@ -153,6 +153,7 @@ export type PublishRevisionDeps = {
 	origin: OriginClient;
 	now?: () => Date;
 	randomRevisionId?: () => string;
+	beforeAllocate?: () => void;
 	onAllocated?: (allocated: {
 		revisionId: string;
 		generation: number;
@@ -737,6 +738,10 @@ export async function prepareInstantFinishRevision(
 	const spec = sealed.spec;
 	await expireAbandonedPreparedRevisions(app, now());
 	const mintRevisionId = deps.randomRevisionId ?? newRevisionId;
+	deps.beforeAllocate?.();
+	if (deps.origin.signal?.aborted) {
+		throw new RevisionPublicationError(499, "Prepare aborted");
+	}
 	const allocated = await app.transaction(async (tx) =>
 		allocateRevision(
 			tx,
@@ -756,6 +761,7 @@ export async function prepareInstantFinishRevision(
 	}
 	const stopTracking = trackOriginPrepare(allocated.revisionId);
 	try {
+		if (deps.onAllocated) await deps.onAllocated(allocated);
 		await transition(app, allocated.revisionId, "PREPARING", now());
 		const prepared = await produceAndVerify(
 			input,

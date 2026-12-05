@@ -250,7 +250,9 @@ describe("revision prepare route", () => {
 
 	it("marks the revision failed when the request aborts and no publish joined", async () => {
 		const controller = new AbortController();
-		prepareOwnerRevision.mockImplementation(() => {
+		prepareOwnerRevision.mockImplementation((_input, options) => {
+			options?.beforeAllocate?.();
+			options?.onAllocated?.({ revisionId: "rev-aborted" });
 			controller.abort();
 			return new Promise(() => {});
 		});
@@ -270,12 +272,15 @@ describe("revision prepare route", () => {
 		expect(response.status).toBe(499);
 		expect(failUnjoinedInflightPrepare).toHaveBeenCalledWith({
 			videoId: "video-1",
+			revisionId: "rev-aborted",
 		});
 	});
 
 	it("does not fail a prepare a publish has joined", async () => {
 		const controller = new AbortController();
-		prepareOwnerRevision.mockImplementation(async () => {
+		prepareOwnerRevision.mockImplementation(async (_input, options) => {
+			options?.beforeAllocate?.();
+			options?.onAllocated?.({ revisionId: "rev-joined" });
 			controller.abort();
 			return {
 				success: true,
@@ -302,6 +307,7 @@ describe("revision prepare route", () => {
 		});
 		expect(failUnjoinedInflightPrepare).toHaveBeenCalledWith({
 			videoId: "video-1",
+			revisionId: "rev-joined",
 		});
 	});
 
@@ -310,6 +316,8 @@ describe("revision prepare route", () => {
 		let seen: AbortSignal | undefined;
 		prepareOwnerRevision.mockImplementation((_input, options) => {
 			seen = options?.signal;
+			options?.beforeAllocate?.();
+			options?.onAllocated?.({ revisionId: "rev-aborted" });
 			controller.abort();
 			return new Promise(() => {});
 		});
@@ -333,6 +341,8 @@ describe("revision prepare route", () => {
 		let seen: AbortSignal | undefined;
 		prepareOwnerRevision.mockImplementation(async (_input, options) => {
 			seen = options?.signal;
+			options?.beforeAllocate?.();
+			options?.onAllocated?.({ revisionId: "rev-joined" });
 			controller.abort();
 			return {
 				success: true,
@@ -353,5 +363,206 @@ describe("revision prepare route", () => {
 		);
 		expect(response.status).toBe(200);
 		expect(seen?.aborted).toBe(false);
+	});
+
+	it.each([
+		["PREPARING", "editor"],
+		[undefined, "editor"],
+		["SUPERSEDED", "editor"],
+		["READY", "editor"],
+		["PREPARING", "other-tab"],
+		[undefined, "other-tab"],
+		["SUPERSEDED", "other-tab"],
+		["READY", "other-tab"],
+	])(
+		"isolates A's abort after B allocates (A state: %s, B session: %s)",
+		async (stateA, sessionB) => {
+			const controller = new AbortController();
+			const states = new Map<string, string>();
+			const finishes = new Map<string, () => void>();
+			const signals = new Map<string, AbortSignal>();
+			prepareOwnerRevision.mockImplementation((input, options) => {
+				const id = input.draftVersion === 2 ? "rev-a" : "rev-b";
+				signals.set(id, options.signal);
+				options?.beforeAllocate?.();
+				if (id === "rev-b" || stateA) {
+					states.set(id, id === "rev-a" && stateA ? stateA : "PREPARING");
+					options?.onAllocated?.({ revisionId: id });
+				}
+				return new Promise((resolve) => {
+					finishes.set(id, () => {
+						if (!states.has(id)) {
+							states.set(id, "PREPARING");
+							options?.onAllocated?.({ revisionId: id });
+						}
+						resolve({ success: true, revisionId: id, generation: 5 });
+					});
+				});
+			});
+			failUnjoinedInflightPrepare.mockImplementation(async (input) => {
+				let markedFailed = false;
+				for (const [id, state] of states) {
+					if (
+						(!("revisionId" in input) || input.revisionId === id) &&
+						state === "PREPARING"
+					) {
+						states.set(id, "FAILED");
+						markedFailed = true;
+					}
+				}
+				return { markedFailed, joined: false };
+			});
+			const { POST } = await import("@/app/api/video/revision/prepare/route");
+			const a = POST(
+				request("http://127.0.0.1:32120/api/video/revision/prepare", {
+					...sameOrigin,
+					signal: controller.signal,
+				}),
+			);
+			await vi.waitFor(() => expect(finishes.has("rev-a")).toBe(true));
+			const b = POST(
+				request("http://127.0.0.1:32120/api/video/revision/prepare", {
+					...sameOrigin,
+					body: { ...sameOrigin.body, draftVersion: 3, draftSession: sessionB },
+				}),
+			);
+			try {
+				await vi.waitFor(() => expect(states.get("rev-b")).toBe("PREPARING"));
+				controller.abort();
+				if (stateA) {
+					await vi.waitFor(() =>
+						expect(failUnjoinedInflightPrepare).toHaveBeenCalledOnce(),
+					);
+				} else {
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					expect(failUnjoinedInflightPrepare).not.toHaveBeenCalled();
+				}
+				expect(states.get("rev-b")).toBe("PREPARING");
+				expect(signals.get("rev-b")?.aborted).toBe(false);
+				expect(signals.get("rev-a")?.aborted).toBe(Boolean(stateA));
+				expect(states.get("rev-a")).toBe(
+					stateA === "PREPARING" ? "FAILED" : stateA,
+				);
+				finishes.get("rev-a")?.();
+				expect((await a).status).toBe(
+					!stateA || stateA === "PREPARING" ? 499 : 200,
+				);
+				if (!stateA) {
+					expect(failUnjoinedInflightPrepare).toHaveBeenLastCalledWith({
+						videoId: "video-1",
+						revisionId: "rev-a",
+					});
+					expect(states.get("rev-a")).toBe("FAILED");
+				}
+				expect(states.get("rev-b")).toBe("PREPARING");
+			} finally {
+				finishes.get("rev-a")?.();
+				finishes.get("rev-b")?.();
+				await Promise.all([a, b]);
+			}
+		},
+	);
+
+	it.each(["current", "joined", "rejected", "catch-rejected"])(
+		"settles an aborted prepare without fresh allocation (%s)",
+		async (outcome) => {
+			const controller = new AbortController();
+			let seen: AbortSignal | undefined;
+			let settle!: () => void;
+			prepareOwnerRevision.mockImplementation((_input, options) => {
+				seen = options.signal;
+				options?.beforeAllocate?.();
+				return new Promise((resolve, reject) => {
+					settle = () => {
+						if (outcome.endsWith("rejected")) {
+							reject(
+								new RevisionPublicationError(403, "Denied before allocation"),
+							);
+						} else {
+							resolve({
+								success: true,
+								revisionId: "rev-existing",
+								generation: 5,
+							});
+						}
+					};
+					if (outcome === "catch-rejected") {
+						controller.abort();
+						settle();
+					}
+				});
+			});
+			failUnjoinedInflightPrepare.mockImplementation(async ({ revisionId }) => {
+				return {
+					markedFailed: false,
+					joined: outcome === "joined" && Boolean(revisionId),
+				};
+			});
+			const { POST } = await import("@/app/api/video/revision/prepare/route");
+			const pending = POST(
+				request("http://127.0.0.1:32120/api/video/revision/prepare", {
+					...sameOrigin,
+					signal: controller.signal,
+				}),
+			);
+			await vi.waitFor(() => expect(seen).toBeDefined());
+			try {
+				if (outcome !== "catch-rejected") {
+					controller.abort();
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					expect.soft(failUnjoinedInflightPrepare).not.toHaveBeenCalled();
+					expect.soft(seen?.aborted).toBe(false);
+					settle();
+				}
+				const response = await pending;
+				expect(response.status).toBe(outcome.endsWith("rejected") ? 403 : 200);
+				expect(failUnjoinedInflightPrepare.mock.calls).toEqual([
+					[{ videoId: "video-1", revisionId: undefined }],
+					...(outcome === "catch-rejected"
+						? []
+						: [
+								[
+									{
+										videoId: "video-1",
+										revisionId:
+											outcome === "rejected" ? undefined : "rev-existing",
+									},
+								],
+							]),
+				]);
+			} finally {
+				settle();
+				await pending;
+			}
+		},
+	);
+
+	it("scopes catch-path abort cleanup to the allocated revision", async () => {
+		const controller = new AbortController();
+		let seen: AbortSignal | undefined;
+		prepareOwnerRevision.mockImplementation(async (_input, options) => {
+			seen = options.signal;
+			options?.beforeAllocate?.();
+			options?.onAllocated?.({ revisionId: "rev-threw" });
+			controller.abort();
+			throw new Error("prepare threw");
+		});
+		failUnjoinedInflightPrepare.mockResolvedValue({
+			markedFailed: true,
+			joined: false,
+		});
+		const { POST } = await import("@/app/api/video/revision/prepare/route");
+		const response = await POST(
+			request("http://127.0.0.1:32120/api/video/revision/prepare", {
+				...sameOrigin,
+				signal: controller.signal,
+			}),
+		);
+		expect(response.status).toBe(499);
+		expect(seen?.aborted).toBe(true);
+		expect(failUnjoinedInflightPrepare).toHaveBeenCalledExactlyOnceWith({
+			videoId: "video-1",
+			revisionId: "rev-threw",
+		});
 	});
 });

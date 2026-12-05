@@ -1,4 +1,5 @@
 import { fail } from "node:assert/strict";
+import { db } from "@cap/database";
 import {
 	comments,
 	editIntent,
@@ -9,6 +10,8 @@ import {
 	videoPublication,
 	videos,
 } from "@cap/database/schema";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
+import { NextRequest } from "next/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
@@ -18,7 +21,16 @@ vi.mock("@cap/env", () => ({
 }));
 vi.mock("@cap/database", () => ({ db: vi.fn() }));
 vi.mock("@/lib/revision-media-grant", () => ({ bumpPolicyEpoch: vi.fn() }));
+const prepareOwnerRevision = vi.hoisted(() => vi.fn<typeof prepareOwner>());
+vi.mock("@/lib/revision-route-guard", () => ({
+	revisionRouteDenial: () => null,
+}));
+vi.mock("@/lib/revision-publish", () => ({
+	parseRevisionRouteBody: (body: unknown) => body,
+	prepareOwnerRevision,
+}));
 
+import { POST } from "@/app/api/video/revision/prepare/route";
 import {
 	EDIT_TRANSCRIPT_VERSION,
 	serializeEditTranscript,
@@ -27,11 +39,18 @@ import { encryptEditTranscriptObject } from "@/lib/edit-transcript-storage";
 import { snapsCoveringRanges } from "@/lib/revision-duration-check";
 import { signOriginAttestation } from "@/lib/revision-media-token";
 import {
+	originPrepareIsRunning,
+	PUBLISH_JOINED_PREPARE,
+} from "@/lib/revision-prepare-abort";
+import {
+	allocateRevision,
 	finishInventoryProbe,
+	type PublishRevisionDeps,
 	prepareInstantFinishRevision,
 	publishInstantFinishRevision,
 } from "@/lib/revision-publication";
 import type { OriginClient } from "@/lib/revision-publication-origin";
+import type { prepareOwnerRevision as prepareOwner } from "@/lib/revision-publish";
 import { untouchedEditorSpec } from "@/lib/source-prepare";
 
 function deferred() {
@@ -220,6 +239,274 @@ afterEach(() => {
 });
 
 describe("publication independent transcript read", () => {
+	it.each([
+		"committed-joined",
+		"committed-unjoined",
+		"allocating-joined",
+		"before-allocation",
+	])(
+		"cancels origin only before allocation or after the scoped join decision (%s)",
+		async (phase) => {
+			const { database, rows, origin, input } = fixture();
+			finishInventoryProbe.getObject = async () => transcript;
+			finishInventoryProbe.listPrefix = async () => [];
+			const reachedGate = deferred();
+			const releaseGate = deferred();
+			const releaseCommit = deferred();
+			const committed = deferred();
+			const runTransaction = database.transaction.bind(database);
+			let held = false;
+			let transactions = 0;
+			database.transaction = async (run) => {
+				transactions++;
+				if (phase === "allocating-joined" && transactions === 3) {
+					reachedGate.resolve();
+					await releaseCommit.promise;
+				}
+				const result = await runTransaction(run);
+				if (
+					phase !== "before-allocation" &&
+					!held &&
+					rows.get(editRevision)?.[0]?.state === "COMMITTED_INTENT"
+				) {
+					held = true;
+					committed.resolve();
+					reachedGate.resolve();
+					await releaseGate.promise;
+				}
+				return result;
+			};
+			const selectFrames = origin.selectFrames;
+			if (phase === "before-allocation") {
+				origin.selectFrames = async (body) => {
+					reachedGate.resolve();
+					await Promise.race([
+						releaseGate.promise,
+						new Promise<never>((_resolve, reject) => {
+							originSignal?.addEventListener(
+								"abort",
+								() =>
+									reject(
+										new DOMException(
+											"This operation was aborted",
+											"AbortError",
+										),
+									),
+								{ once: true },
+							);
+						}),
+					]);
+					return selectFrames(body);
+				};
+			}
+			const dialect = new MySqlDialect();
+			vi.mocked(db).mockReturnValue({
+				...database,
+				transaction: (run: Parameters<typeof database.transaction>[0]) =>
+					runTransaction((tx) =>
+						run({
+							...tx,
+							update: (table) => ({
+								set: (value) => ({
+									where: async () => {
+										const row = rows.get(editRevision)?.[0];
+										if (
+											table !== editRevision ||
+											!row ||
+											(row.state !== "COMMITTED_INTENT" &&
+												row.state !== "PREPARING") ||
+											row.error === PUBLISH_JOINED_PREPARE
+										)
+											return [{ affectedRows: 0 }];
+										return tx.update(table).set(value).where();
+									},
+								}),
+							}),
+						}),
+					),
+				select: () => ({
+					from: (table: unknown) => ({
+						where: async (
+							condition: Parameters<typeof dialect.sqlToQuery>[0],
+						) => {
+							const selected = rows.get(table) ?? [];
+							return dialect
+								.sqlToQuery(condition)
+								.sql.includes("in ('COMMITTED_INTENT','PREPARING')")
+								? selected.filter(
+										(row) =>
+											row.state === "COMMITTED_INTENT" ||
+											row.state === "PREPARING",
+									)
+								: selected;
+						},
+					}),
+				}),
+			} as unknown as ReturnType<typeof db>);
+			const onAllocated =
+				vi.fn<NonNullable<PublishRevisionDeps["onAllocated"]>>();
+			const produce = origin.prepareRevision;
+			let originSignal: AbortSignal | undefined;
+			prepareOwnerRevision.mockImplementation((_input, options) => {
+				const signal = options?.signal ?? fail("Missing origin signal");
+				originSignal = signal;
+				return prepareInstantFinishRevision(database, input, {
+					origin: {
+						...origin,
+						signal,
+						prepareRevision: (body) => {
+							signal.throwIfAborted();
+							return produce(body);
+						},
+					},
+					randomRevisionId: () => "revision",
+					beforeAllocate: options?.beforeAllocate,
+					onAllocated: async (allocated) => {
+						await onAllocated(allocated);
+						await options?.onAllocated?.(allocated);
+					},
+				});
+			});
+			const controller = new AbortController();
+			const pending = POST(
+				new NextRequest("http://localhost:3000/api/video/revision/prepare", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(input),
+					signal: controller.signal,
+				}),
+			);
+			try {
+				await Promise.race([
+					reachedGate.promise,
+					pending.then(() => fail("Prepare settled before gate")),
+				]);
+				expect(onAllocated).not.toHaveBeenCalled();
+				if (phase === "allocating-joined") {
+					expect(rows.get(editRevision)).toEqual([]);
+					controller.abort();
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					expect(originSignal?.aborted).toBe(false);
+					releaseCommit.resolve();
+					await committed.promise;
+				}
+				const row = rows.get(editRevision)?.[0];
+				expect(row?.state).toBe(
+					phase === "before-allocation" ? undefined : "COMMITTED_INTENT",
+				);
+				if (phase === "committed-joined" || phase === "allocating-joined") {
+					const joined = await runTransaction((tx) =>
+						allocateRevision(
+							tx as never,
+							{ ...input, baseGeneration: 1 },
+							rows.get(editIntent)?.[0]?.canonicalSpec as typeof input.editSpec,
+							new Date(),
+							() => fail("Done should join the existing revision"),
+						),
+					);
+					expect(joined).toMatchObject({ join: true, revisionId: "revision" });
+					expect(row?.error).toBe(PUBLISH_JOINED_PREPARE);
+				}
+				controller.abort();
+				if (phase === "before-allocation") {
+					expect(originSignal?.aborted).toBe(true);
+					const response = await pending;
+					expect(response.status).toBe(409);
+					await expect(response.json()).resolves.toEqual({
+						error: "This operation was aborted",
+					});
+					expect(rows.get(editRevision)).toEqual([]);
+					expect(rows.get(editIntent)).toEqual([]);
+					expect(rows.get(videoPublication)?.[0]?.generation).toBe(0);
+					expect(onAllocated).not.toHaveBeenCalled();
+					expect(selectFrames).not.toHaveBeenCalled();
+					expect(origin.prepareRevision).not.toHaveBeenCalled();
+					return;
+				}
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				const abortedBeforeNotification = originSignal?.aborted;
+				expect(onAllocated).not.toHaveBeenCalled();
+				releaseGate.resolve();
+				const response = await pending;
+				const joined =
+					phase === "committed-joined" || phase === "allocating-joined";
+				expect.soft(response.status).toBe(joined ? 200 : 499);
+				expect
+					.soft(rows.get(editRevision)?.[0]?.state)
+					.toBe(joined ? "READY" : "SUPERSEDED");
+				expect.soft(abortedBeforeNotification).toBe(false);
+				expect.soft(originSignal?.aborted).toBe(!joined);
+				expect(onAllocated).toHaveBeenCalledOnce();
+			} finally {
+				releaseCommit.resolve();
+				releaseGate.resolve();
+				await pending;
+			}
+		},
+	);
+
+	it.each(["already-aborted", "expiry", "before-allocate"])(
+		"does not allocate when cancellation is pending at the allocation boundary (%s)",
+		async (phase) => {
+			const { database, rows, origin, input } = fixture();
+			finishInventoryProbe.getObject = async () => transcript;
+			finishInventoryProbe.listPrefix = async () => [];
+			const controller = new AbortController();
+			if (phase === "already-aborted") controller.abort();
+			const update = database.update;
+			database.update = (table) => ({
+				set: (value) => ({
+					where: async () => {
+						const result = await update(table).set(value).where();
+						if (phase === "expiry" && value.state === "EXPIRED")
+							controller.abort();
+						return result;
+					},
+				}),
+			});
+			const beforeAllocate = vi.fn(() => {
+				if (phase === "before-allocate") controller.abort();
+			});
+			const randomRevisionId = vi.fn(() => "revision");
+			const transaction = vi.spyOn(database, "transaction");
+			await expect(
+				prepareInstantFinishRevision(database, input, {
+					origin: { ...origin, signal: controller.signal },
+					beforeAllocate,
+					randomRevisionId,
+				}),
+			).rejects.toMatchObject({ status: 499, message: "Prepare aborted" });
+			expect(beforeAllocate).toHaveBeenCalledOnce();
+			expect(transaction).toHaveBeenCalledTimes(2);
+			expect(randomRevisionId).not.toHaveBeenCalled();
+			expect(rows.get(editRevision)).toEqual([]);
+			expect(rows.get(editIntent)).toEqual([]);
+			expect(rows.get(videoPublication)?.[0]?.generation).toBe(0);
+			expect(origin.prepareRevision).not.toHaveBeenCalled();
+		},
+	);
+
+	it("reports its committed allocation before preparing origin bytes", async () => {
+		const { database, rows, origin, input } = fixture();
+		finishInventoryProbe.getObject = async () => transcript;
+		finishInventoryProbe.listPrefix = async () => [];
+		const onAllocated = vi.fn<NonNullable<PublishRevisionDeps["onAllocated"]>>(
+			async (allocated) => {
+				expect(allocated.revisionId).toBe("revision");
+				expect(rows.get(editRevision)?.[0]?.state).toBe("COMMITTED_INTENT");
+				expect(originPrepareIsRunning(allocated.revisionId)).toBe(true);
+				expect(origin.prepareRevision).not.toHaveBeenCalled();
+			},
+		);
+		await prepareInstantFinishRevision(database, input, {
+			origin,
+			randomRevisionId: () => "revision",
+			onAllocated,
+		});
+		expect(onAllocated).toHaveBeenCalledOnce();
+		expect(originPrepareIsRunning("revision")).toBe(false);
+	});
+
 	it.each([
 		[
 			new DOMException("This operation was aborted", "AbortError"),

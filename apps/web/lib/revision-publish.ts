@@ -10,6 +10,7 @@ import type { EditTranscript } from "@/lib/edit-transcript";
 import { isInstantFinishEnabledForOwner } from "@/lib/instant-finish-flag";
 import { mintRevisionMediaGrant } from "@/lib/revision-media-grant";
 import {
+	type PublishRevisionDeps,
 	prepareInstantFinishRevision,
 	publishInstantFinishRevision,
 	RevisionPublicationError,
@@ -151,7 +152,11 @@ function recordedInput(
 
 export async function prepareOwnerRevision(
 	input: PublishVideoRevisionInput,
-	options?: { signal?: AbortSignal },
+	options?: {
+		signal?: AbortSignal;
+		beforeAllocate?: PublishRevisionDeps["beforeAllocate"];
+		onAllocated?: PublishRevisionDeps["onAllocated"];
+	},
 ) {
 	const started = performance.now();
 	const timing = (phase: string) => {
@@ -182,7 +187,11 @@ export async function prepareOwnerRevision(
 			video,
 			await currentRevisionChapters(input.videoId, video.ownerId),
 		),
-		{ origin: httpOriginClient(options?.signal) },
+		{
+			origin: httpOriginClient(options?.signal),
+			beforeAllocate: options?.beforeAllocate,
+			onAllocated: options?.onAllocated,
+		},
 	);
 }
 
