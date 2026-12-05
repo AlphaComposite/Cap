@@ -251,6 +251,7 @@ describe("revision prepare route", () => {
 	it("marks the revision failed when the request aborts and no publish joined", async () => {
 		const controller = new AbortController();
 		prepareOwnerRevision.mockImplementation((_input, options) => {
+			options?.beforeAllocate?.();
 			options?.onAllocated?.({ revisionId: "rev-aborted" });
 			controller.abort();
 			return new Promise(() => {});
@@ -278,6 +279,7 @@ describe("revision prepare route", () => {
 	it("does not fail a prepare a publish has joined", async () => {
 		const controller = new AbortController();
 		prepareOwnerRevision.mockImplementation(async (_input, options) => {
+			options?.beforeAllocate?.();
 			options?.onAllocated?.({ revisionId: "rev-joined" });
 			controller.abort();
 			return {
@@ -314,6 +316,7 @@ describe("revision prepare route", () => {
 		let seen: AbortSignal | undefined;
 		prepareOwnerRevision.mockImplementation((_input, options) => {
 			seen = options?.signal;
+			options?.beforeAllocate?.();
 			options?.onAllocated?.({ revisionId: "rev-aborted" });
 			controller.abort();
 			return new Promise(() => {});
@@ -338,6 +341,7 @@ describe("revision prepare route", () => {
 		let seen: AbortSignal | undefined;
 		prepareOwnerRevision.mockImplementation(async (_input, options) => {
 			seen = options?.signal;
+			options?.beforeAllocate?.();
 			options?.onAllocated?.({ revisionId: "rev-joined" });
 			controller.abort();
 			return {
@@ -380,6 +384,7 @@ describe("revision prepare route", () => {
 			prepareOwnerRevision.mockImplementation((input, options) => {
 				const id = input.draftVersion === 2 ? "rev-a" : "rev-b";
 				signals.set(id, options.signal);
+				options?.beforeAllocate?.();
 				if (id === "rev-b" || stateA) {
 					states.set(id, id === "rev-a" && stateA ? stateA : "PREPARING");
 					options?.onAllocated?.({ revisionId: id });
@@ -466,6 +471,7 @@ describe("revision prepare route", () => {
 			let settle!: () => void;
 			prepareOwnerRevision.mockImplementation((_input, options) => {
 				seen = options.signal;
+				options?.beforeAllocate?.();
 				return new Promise((resolve, reject) => {
 					settle = () => {
 						if (outcome.endsWith("rejected")) {
@@ -536,6 +542,7 @@ describe("revision prepare route", () => {
 		let seen: AbortSignal | undefined;
 		prepareOwnerRevision.mockImplementation(async (_input, options) => {
 			seen = options.signal;
+			options?.beforeAllocate?.();
 			options?.onAllocated?.({ revisionId: "rev-threw" });
 			controller.abort();
 			throw new Error("prepare threw");

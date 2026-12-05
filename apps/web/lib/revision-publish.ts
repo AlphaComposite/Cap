@@ -154,6 +154,7 @@ export async function prepareOwnerRevision(
 	input: PublishVideoRevisionInput,
 	options?: {
 		signal?: AbortSignal;
+		beforeAllocate?: PublishRevisionDeps["beforeAllocate"];
 		onAllocated?: PublishRevisionDeps["onAllocated"];
 	},
 ) {
@@ -188,6 +189,7 @@ export async function prepareOwnerRevision(
 		),
 		{
 			origin: httpOriginClient(options?.signal),
+			beforeAllocate: options?.beforeAllocate,
 			onAllocated: options?.onAllocated,
 		},
 	);

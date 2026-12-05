@@ -239,17 +239,30 @@ afterEach(() => {
 });
 
 describe("publication independent transcript read", () => {
-	it.each(["committed-joined", "committed-unjoined", "before-allocation"])(
-		"waits for allocation notification before cancelling origin (%s)",
+	it.each([
+		"committed-joined",
+		"committed-unjoined",
+		"allocating-joined",
+		"before-allocation",
+	])(
+		"cancels origin only before allocation or after the scoped join decision (%s)",
 		async (phase) => {
 			const { database, rows, origin, input } = fixture();
 			finishInventoryProbe.getObject = async () => transcript;
 			finishInventoryProbe.listPrefix = async () => [];
 			const reachedGate = deferred();
 			const releaseGate = deferred();
+			const releaseCommit = deferred();
+			const committed = deferred();
 			const runTransaction = database.transaction.bind(database);
 			let held = false;
+			let transactions = 0;
 			database.transaction = async (run) => {
+				transactions++;
+				if (phase === "allocating-joined" && transactions === 3) {
+					reachedGate.resolve();
+					await releaseCommit.promise;
+				}
 				const result = await runTransaction(run);
 				if (
 					phase !== "before-allocation" &&
@@ -257,16 +270,32 @@ describe("publication independent transcript read", () => {
 					rows.get(editRevision)?.[0]?.state === "COMMITTED_INTENT"
 				) {
 					held = true;
+					committed.resolve();
 					reachedGate.resolve();
 					await releaseGate.promise;
 				}
 				return result;
 			};
+			const selectFrames = origin.selectFrames;
 			if (phase === "before-allocation") {
-				const selectFrames = origin.selectFrames;
 				origin.selectFrames = async (body) => {
 					reachedGate.resolve();
-					await releaseGate.promise;
+					await Promise.race([
+						releaseGate.promise,
+						new Promise<never>((_resolve, reject) => {
+							originSignal?.addEventListener(
+								"abort",
+								() =>
+									reject(
+										new DOMException(
+											"This operation was aborted",
+											"AbortError",
+										),
+									),
+								{ once: true },
+							);
+						}),
+					]);
 					return selectFrames(body);
 				};
 			}
@@ -331,6 +360,7 @@ describe("publication independent transcript read", () => {
 						},
 					},
 					randomRevisionId: () => "revision",
+					beforeAllocate: options?.beforeAllocate,
 					onAllocated: async (allocated) => {
 						await onAllocated(allocated);
 						await options?.onAllocated?.(allocated);
@@ -352,11 +382,19 @@ describe("publication independent transcript read", () => {
 					pending.then(() => fail("Prepare settled before gate")),
 				]);
 				expect(onAllocated).not.toHaveBeenCalled();
+				if (phase === "allocating-joined") {
+					expect(rows.get(editRevision)).toEqual([]);
+					controller.abort();
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					expect(originSignal?.aborted).toBe(false);
+					releaseCommit.resolve();
+					await committed.promise;
+				}
 				const row = rows.get(editRevision)?.[0];
 				expect(row?.state).toBe(
 					phase === "before-allocation" ? undefined : "COMMITTED_INTENT",
 				);
-				if (phase === "committed-joined") {
+				if (phase === "committed-joined" || phase === "allocating-joined") {
 					const joined = await runTransaction((tx) =>
 						allocateRevision(
 							tx as never,
@@ -370,12 +408,28 @@ describe("publication independent transcript read", () => {
 					expect(row?.error).toBe(PUBLISH_JOINED_PREPARE);
 				}
 				controller.abort();
+				if (phase === "before-allocation") {
+					expect(originSignal?.aborted).toBe(true);
+					const response = await pending;
+					expect(response.status).toBe(409);
+					await expect(response.json()).resolves.toEqual({
+						error: "This operation was aborted",
+					});
+					expect(rows.get(editRevision)).toEqual([]);
+					expect(rows.get(editIntent)).toEqual([]);
+					expect(rows.get(videoPublication)?.[0]?.generation).toBe(0);
+					expect(onAllocated).not.toHaveBeenCalled();
+					expect(selectFrames).not.toHaveBeenCalled();
+					expect(origin.prepareRevision).not.toHaveBeenCalled();
+					return;
+				}
 				await new Promise<void>((resolve) => setImmediate(resolve));
 				const abortedBeforeNotification = originSignal?.aborted;
 				expect(onAllocated).not.toHaveBeenCalled();
 				releaseGate.resolve();
 				const response = await pending;
-				const joined = phase === "committed-joined";
+				const joined =
+					phase === "committed-joined" || phase === "allocating-joined";
 				expect.soft(response.status).toBe(joined ? 200 : 499);
 				expect
 					.soft(rows.get(editRevision)?.[0]?.state)
@@ -384,9 +438,51 @@ describe("publication independent transcript read", () => {
 				expect.soft(originSignal?.aborted).toBe(!joined);
 				expect(onAllocated).toHaveBeenCalledOnce();
 			} finally {
+				releaseCommit.resolve();
 				releaseGate.resolve();
 				await pending;
 			}
+		},
+	);
+
+	it.each(["already-aborted", "expiry", "before-allocate"])(
+		"does not allocate when cancellation is pending at the allocation boundary (%s)",
+		async (phase) => {
+			const { database, rows, origin, input } = fixture();
+			finishInventoryProbe.getObject = async () => transcript;
+			finishInventoryProbe.listPrefix = async () => [];
+			const controller = new AbortController();
+			if (phase === "already-aborted") controller.abort();
+			const update = database.update;
+			database.update = (table) => ({
+				set: (value) => ({
+					where: async () => {
+						const result = await update(table).set(value).where();
+						if (phase === "expiry" && value.state === "EXPIRED")
+							controller.abort();
+						return result;
+					},
+				}),
+			});
+			const beforeAllocate = vi.fn(() => {
+				if (phase === "before-allocate") controller.abort();
+			});
+			const randomRevisionId = vi.fn(() => "revision");
+			const transaction = vi.spyOn(database, "transaction");
+			await expect(
+				prepareInstantFinishRevision(database, input, {
+					origin: { ...origin, signal: controller.signal },
+					beforeAllocate,
+					randomRevisionId,
+				}),
+			).rejects.toMatchObject({ status: 499, message: "Prepare aborted" });
+			expect(beforeAllocate).toHaveBeenCalledOnce();
+			expect(transaction).toHaveBeenCalledTimes(2);
+			expect(randomRevisionId).not.toHaveBeenCalled();
+			expect(rows.get(editRevision)).toEqual([]);
+			expect(rows.get(editIntent)).toEqual([]);
+			expect(rows.get(videoPublication)?.[0]?.generation).toBe(0);
+			expect(origin.prepareRevision).not.toHaveBeenCalled();
 		},
 	);
 
