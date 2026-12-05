@@ -461,6 +461,82 @@ describe("editor publish unmount", () => {
 		}
 	});
 
+	it("rearms the prepare when a cut is undone to the baseline and redone", async () => {
+		vi.useFakeTimers();
+		try {
+			let refuse!: (error: unknown) => void;
+			harness.post.mockImplementationOnce(
+				() =>
+					new Promise((_, reject) => {
+						refuse = reject;
+					}),
+			);
+			await act(async () =>
+				root.render(editorElement(createIdentityEditSpec(DURATION))),
+			);
+			const timeline = container.querySelector("[data-editor-timeline]");
+			if (!timeline) throw new Error("Missing timeline");
+			vi.spyOn(timeline, "getBoundingClientRect").mockReturnValue(
+				new DOMRect(0, 0, 100, 10),
+			);
+			await act(async () => {
+				timeline.dispatchEvent(
+					new MouseEvent("pointerdown", {
+						button: 0,
+						clientX: 50,
+						bubbles: true,
+					}),
+				);
+				window.dispatchEvent(
+					new MouseEvent("pointerup", { button: 0, clientX: 50 }),
+				);
+			});
+			const click = async (label: string) => {
+				const button = [...container.querySelectorAll("button")].find(
+					(node) =>
+						node.getAttribute("aria-label") === label ||
+						node.textContent === label,
+				);
+				if (!button || button.disabled)
+					throw new Error(`Missing enabled button: ${label}`);
+				await act(async () => button.click());
+			};
+			await click("Split");
+			await click("Delete");
+			expect(container.textContent).toContain("Edited");
+			await act(async () =>
+				vi.advanceTimersByTimeAsync(SETTLE_PREPARE_DEBOUNCE_MS),
+			);
+			expect(harness.post).toHaveBeenCalledTimes(1);
+			const [path, original, signal] = harness.post.mock.calls[0] as [
+				string,
+				{ editSpec: { keepRanges: unknown } },
+				AbortSignal,
+			];
+			expect(path).toBe("/api/video/revision/prepare");
+			await click("Undo");
+			expect(container.textContent).not.toContain("Edited");
+			expect(signal.aborted).toBe(true);
+			await act(async () =>
+				vi.advanceTimersByTimeAsync(SETTLE_PREPARE_DEBOUNCE_MS * 3),
+			);
+			expect(harness.post).toHaveBeenCalledTimes(1);
+			await click("Redo");
+			await act(async () =>
+				refuse(new RevisionRouteError(409, SOURCE_RELOCATION_PENDING_MESSAGE)),
+			);
+			await act(async () =>
+				vi.advanceTimersByTimeAsync(SETTLE_PREPARE_DEBOUNCE_MS * 3),
+			);
+			expect(harness.post.mock.calls.map(([url]) => url)).toEqual([path, path]);
+			expect(
+				(harness.post.mock.calls[1] as [string, typeof original])[1].editSpec,
+			).toEqual(original.editSpec);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("retries relocation-pending prepare while editing and stops after READY", async () => {
 		vi.useFakeTimers();
 		try {

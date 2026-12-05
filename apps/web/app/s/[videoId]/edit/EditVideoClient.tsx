@@ -1383,8 +1383,19 @@ export function EditVideoClient({
 	}, [video.id, video.ownerId]);
 
 	useEffect(() => {
-		// Done never publishes an unchanged cut list, so preparing one is wasted work.
-		if (!instantFinish?.enabled || isSaving || !hasTimelineChanges) return;
+		if (!instantFinish?.enabled || isSaving) return;
+		if (!hasTimelineChanges) {
+			// Done never publishes an unchanged cut list, so none is prepared here.
+			// Still drop a prepare left over from an undone cut, so a redo arms afresh.
+			prepareOnceRef.current.forgetIfDifferent("");
+			settleRequestRef.current = nextSettlePrepare(
+				settlePrepareRef.current,
+				settleRequestRef.current,
+			).requestId;
+			settlePrepareRef.current = null;
+			prepareTrackRef.current = null;
+			return;
+		}
 		const spec = editSpec;
 		const key = prepareSpecKey(normalizeVideoEditSpec(spec));
 		const once = prepareOnceRef.current;
