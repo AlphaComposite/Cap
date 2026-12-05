@@ -424,6 +424,114 @@ class DownloadTests(unittest.TestCase):
                 self.release.set()
                 self.app.drain_downloads(5)
 
+    def test_public_repair_worker_completing_after_alive_check_starts_once(self) -> None:
+        self._prepare_source(self._write_source())
+        self._prepare_revision()
+        self._wait_ready()
+        dest = self._namespace() / "download.mp4"
+        complete = dest.read_bytes()
+        side = lib_origin.sidecar_path(dest)
+        side.unlink()
+        token = grant_mod.mint(GRANT, claims(artifact="download"))
+        path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
+        entered = threading.Event()
+        real_remux = server.remux_download
+        real_alive, real_start = threading.Thread.is_alive, threading.Thread.start
+        observed, starts = [], []
+
+        def pause_remux(*args):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(self.release.wait(5))
+            return real_remux(*args)
+
+        def count_start(thread):
+            if thread.name == "revision-download":
+                starts.append(thread)
+            return real_start(thread)
+
+        with patch.object(server, "remux_download", side_effect=pause_remux) as remux, patch.object(
+            threading.Thread, "start", count_start
+        ):
+            try:
+                self.assertEqual(self._req(path)[0], 202)
+                self.assertTrue(entered.wait(5))
+                first = self.app._downloads[REV].thread
+                assert first is not None
+
+                def complete_after_alive_check(thread):
+                    alive = real_alive(thread)
+                    if thread is first and self.app._download_lock.locked():
+                        observed.append(alive)
+                        if alive and len(observed) == 1:
+                            self.release.set()
+                            first.join(5)
+                            self.assertFalse(real_alive(first))
+                            self.assertTrue(side.is_file())
+                    return alive
+
+                with patch.object(threading.Thread, "is_alive", complete_after_alive_check):
+                    self.assertEqual(self._req(path)[0], 202)
+                self.app.drain_downloads(5)
+                self.assertEqual((len(starts), remux.call_count), (1, 1))
+                self.assertEqual(observed, [True])
+                status, _, body = self._req(path)
+                self.assertEqual((status, body), (200, complete))
+            finally:
+                self.release.set()
+                self.app.drain_downloads(5)
+
+    def test_internal_download_optional_source_lookup_failure_still_builds(self) -> None:
+        self._prepare_source(self._write_source())
+        self._prepare_revision()
+        self._wait_ready()
+        dest = self._namespace() / "download.mp4"
+        complete = dest.read_bytes()
+        side = lib_origin.sidecar_path(dest)
+        side.unlink()
+        foreground, _ = lib_origin.begin_revision_encode("othervideo", "publish", "otherrevision")
+        real_hold, real_origin = lib_origin.begin_download_hold, self.app._origin_for
+        real_start = threading.Thread.start
+        admitted, lookups, starts = [], [], []
+
+        def release_foreground(*args):
+            hold = real_hold(*args)
+            admitted.append(hold is not None)
+            if len(admitted) == 1:
+                self.assertIsNone(hold)
+                foreground.finish()
+            return hold
+
+        def transient_lookup(*args, **kwargs):
+            worker = threading.current_thread().name == "revision-download"
+            lookups.append(worker)
+            if not worker:
+                raise OSError("transient source lookup")
+            return real_origin(*args, **kwargs)
+
+        def count_start(thread):
+            if thread.name == "revision-download":
+                starts.append(thread)
+            return real_start(thread)
+
+        try:
+            with patch.object(lib_origin, "begin_download_hold", side_effect=release_foreground), patch.object(
+                self.app, "_origin_for", side_effect=transient_lookup
+            ), patch.object(threading.Thread, "start", count_start):
+                status, headers, body = self._post_download()
+                self.app.drain_downloads(5)
+            self.assertEqual((status, headers["Content-Type"]), (202, "application/json"))
+            self.assertEqual(json.loads(body), {"status": "building"})
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(admitted, [False, True, True])
+            self.assertEqual(lookups, [False, True])
+            self.assertTrue(side.is_file())
+            path = f"/internal/revisions/{REV}/download"
+            status, _, body = self._req(path, headers=self._service("GET", path))
+            self.assertEqual((status, body), (200, complete))
+        finally:
+            foreground.finish()
+
     def test_failure_logs_one_line(self) -> None:
         self._write_source()
         self._prepare_source(f"owner/{VIDEO}/source/original.mp4")

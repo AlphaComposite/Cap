@@ -1000,21 +1000,24 @@ class OriginApp:
                 hold.finish()
         with self._download_lock:
             job = self._downloads.get(revision_id)
-            if origin is None and (job is None or job.thread is None or not job.thread.is_alive()):
+            alive = job is not None and job.thread is not None and job.thread.is_alive()
+            if origin is None and not alive:
                 hold = lib_origin.begin_download_hold(row.video_id, revision_id)
                 if hold is not None:
                     try:
                         origin = self._origin_for(row.video_id, row.source_id, ranges, revision_id=revision_id)
+                    except Exception:
+                        origin = None
                     finally:
                         hold.finish()
             # ponytail: first verification still hashes under this lock; upgrade to verification outside the lock.
             ready = origin is not None and _download_ready(origin, verify_hash=False)
-            if ready and (job is None or job.thread is None or not job.thread.is_alive()):
+            if ready and not alive:
                 self._downloads.pop(revision_id, None)
                 return self._json(200, {"status": "ready"})
             if ready:
                 return self._json(200, {"status": "ready"})
-            if job is not None and job.thread is not None and job.thread.is_alive():
+            if alive:
                 return self._json(202, {"status": "building"})
             if job is not None and job.failed and not job.reported:
                 job.reported = True
