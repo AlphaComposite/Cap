@@ -39,7 +39,13 @@ export async function POST(request: NextRequest) {
 		);
 	}
 	const originAbort = new AbortController();
-	const prepared = prepareOwnerRevision(input, { signal: originAbort.signal });
+	let revisionId: string | undefined;
+	const prepared = prepareOwnerRevision(input, {
+		signal: originAbort.signal,
+		onAllocated: async (allocated) => {
+			revisionId = allocated.revisionId;
+		},
+	});
 	const aborted = new Promise<"aborted">((resolve) => {
 		if (request.signal.aborted) {
 			resolve("aborted");
@@ -57,6 +63,7 @@ export async function POST(request: NextRequest) {
 		if (winner.kind === "aborted" || request.signal.aborted) {
 			const decision = await failUnjoinedInflightPrepare({
 				videoId: input.videoId,
+				revisionId,
 			});
 			if (!decision.joined) originAbort.abort();
 			if (decision.markedFailed) {
@@ -94,6 +101,7 @@ export async function POST(request: NextRequest) {
 		if (request.signal.aborted) {
 			const decision = await failUnjoinedInflightPrepare({
 				videoId: input.videoId,
+				revisionId,
 			});
 			if (!decision.joined) originAbort.abort();
 			if (decision.markedFailed) {

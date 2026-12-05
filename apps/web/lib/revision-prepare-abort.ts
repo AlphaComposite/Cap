@@ -43,10 +43,7 @@ function videoId(value: string): Video.VideoId {
 	return value as Video.VideoId;
 }
 
-async function inflightRows(input: { videoId?: string; revisionId?: string }) {
-	const revision = input.revisionId
-		? eq(editRevision.revisionId, input.revisionId)
-		: eq(editRevision.videoId, videoId(input.videoId ?? ""));
+async function inflightRows(revisionId: string) {
 	return db()
 		.select({
 			revisionId: editRevision.revisionId,
@@ -56,7 +53,7 @@ async function inflightRows(input: { videoId?: string; revisionId?: string }) {
 		.from(editRevision)
 		.where(
 			and(
-				revision,
+				eq(editRevision.revisionId, revisionId),
 				sql`${editRevision.state} in ('COMMITTED_INTENT','PREPARING')`,
 			),
 		);
@@ -77,18 +74,17 @@ async function parentVideoId(input: {
 
 export async function failUnjoinedInflightPrepare(input: {
 	videoId?: string;
-	revisionId?: string;
+	revisionId: string | undefined;
 }): Promise<{ markedFailed: boolean; joined: boolean }> {
-	const rows = await inflightRows(input);
+	if (!input.revisionId) return { markedFailed: false, joined: false };
+	const rows = await inflightRows(input.revisionId);
 	if (rows.some((row) => row.error === PUBLISH_JOINED_PREPARE)) {
 		return { markedFailed: false, joined: true };
 	}
 	if (rows.some((row) => originPrepareIsRunning(row.revisionId))) {
 		return { markedFailed: false, joined: false };
 	}
-	const revision = input.revisionId
-		? eq(editRevision.revisionId, input.revisionId)
-		: eq(editRevision.videoId, videoId(input.videoId ?? ""));
+	const revision = eq(editRevision.revisionId, input.revisionId);
 	const parentId = await parentVideoId(input);
 	const updated = await db().transaction(async (tx) => {
 		if (parentId) {

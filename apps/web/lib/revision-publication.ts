@@ -756,6 +756,7 @@ export async function prepareInstantFinishRevision(
 	}
 	const stopTracking = trackOriginPrepare(allocated.revisionId);
 	try {
+		if (deps.onAllocated) await deps.onAllocated(allocated);
 		await transition(app, allocated.revisionId, "PREPARING", now());
 		const prepared = await produceAndVerify(
 			input,
