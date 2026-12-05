@@ -26,8 +26,10 @@ import {
 import { encryptEditTranscriptObject } from "@/lib/edit-transcript-storage";
 import { snapsCoveringRanges } from "@/lib/revision-duration-check";
 import { signOriginAttestation } from "@/lib/revision-media-token";
+import { originPrepareIsRunning } from "@/lib/revision-prepare-abort";
 import {
 	finishInventoryProbe,
+	type PublishRevisionDeps,
 	prepareInstantFinishRevision,
 	publishInstantFinishRevision,
 } from "@/lib/revision-publication";
@@ -220,6 +222,27 @@ afterEach(() => {
 });
 
 describe("publication independent transcript read", () => {
+	it("reports its committed allocation before preparing origin bytes", async () => {
+		const { database, rows, origin, input } = fixture();
+		finishInventoryProbe.getObject = async () => transcript;
+		finishInventoryProbe.listPrefix = async () => [];
+		const onAllocated = vi.fn<NonNullable<PublishRevisionDeps["onAllocated"]>>(
+			async (allocated) => {
+				expect(allocated.revisionId).toBe("revision");
+				expect(rows.get(editRevision)?.[0]?.state).toBe("COMMITTED_INTENT");
+				expect(originPrepareIsRunning(allocated.revisionId)).toBe(true);
+				expect(origin.prepareRevision).not.toHaveBeenCalled();
+			},
+		);
+		await prepareInstantFinishRevision(database, input, {
+			origin,
+			randomRevisionId: () => "revision",
+			onAllocated,
+		});
+		expect(onAllocated).toHaveBeenCalledOnce();
+		expect(originPrepareIsRunning("revision")).toBe(false);
+	});
+
 	it.each([
 		[
 			new DOMException("This operation was aborted", "AbortError"),

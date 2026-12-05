@@ -52,6 +52,7 @@ import {
 import {
 	failUnjoinedInflightPrepare,
 	PUBLISH_JOINED_PREPARE,
+	trackOriginPrepare,
 } from "@/lib/revision-prepare-abort";
 import {
 	allocateRevision,
@@ -1921,6 +1922,61 @@ describe.skipIf(!databaseUrl)("revision publication fence", () => {
 		expect(published.success).toBe(true);
 		expect(origin.preparePosts).toBe(postsBefore + 1);
 	}, 60_000);
+
+	it("fails only A while B's origin prepare keeps running", async () => {
+		const abortVideo = "wireaabortscope";
+		await database.insert(videos).values({
+			id: abortVideo as never,
+			ownerId: ownerId as never,
+			orgId: "wireaorg0000001" as never,
+			source: { type: "webMP4" },
+			duration: 9,
+		});
+		await database.insert(editRevision).values(
+			["scope-a", "scope-b"].map((revisionId, index) => ({
+				revisionId,
+				videoId: abortVideo as never,
+				intentId: revisionId.padEnd(64, "0"),
+				sourceId: "scope-source",
+				generation: index + 1,
+				state: "PREPARING" as const,
+				attempt: 1,
+				createdAt: new Date(),
+				updatedAt: new Date(),
+			})),
+		);
+		const stopB = trackOriginPrepare("scope-b");
+		try {
+			await expect(
+				failUnjoinedInflightPrepare({
+					videoId: abortVideo,
+					revisionId: undefined,
+				}),
+			).resolves.toEqual({ markedFailed: false, joined: false });
+			await expect(
+				failUnjoinedInflightPrepare({
+					videoId: abortVideo,
+					revisionId: "scope-a",
+				}),
+			).resolves.toEqual({ markedFailed: true, joined: false });
+			const rows = await database
+				.select()
+				.from(editRevision)
+				.where(eq(editRevision.videoId, abortVideo as never));
+			expect(rows.find((row) => row.revisionId === "scope-a")?.state).toBe(
+				"FAILED",
+			);
+			expect(rows.find((row) => row.revisionId === "scope-b")?.state).toBe(
+				"PREPARING",
+			);
+		} finally {
+			stopB();
+			await pool.query("DELETE FROM edit_revision WHERE videoId = ?", [
+				abortVideo,
+			]);
+			await pool.query("DELETE FROM videos WHERE id = ?", [abortVideo]);
+		}
+	});
 
 	it("does not deadlock transition(PREPARING) against allocateRevision", async () => {
 		const lockVideo = "wirealock000001";
