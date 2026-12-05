@@ -40,12 +40,18 @@ export async function POST(request: NextRequest) {
 	}
 	const originAbort = new AbortController();
 	let revisionId: string | undefined;
+	let resolveAllocation!: () => void;
+	const allocationKnown = new Promise<void>((resolve) => {
+		resolveAllocation = resolve;
+	});
 	const prepared = prepareOwnerRevision(input, {
 		signal: originAbort.signal,
 		onAllocated: async (allocated) => {
 			revisionId = allocated.revisionId;
+			resolveAllocation();
 		},
 	});
+	void prepared.then(resolveAllocation, resolveAllocation);
 	const aborted = new Promise<"aborted">((resolve) => {
 		if (request.signal.aborted) {
 			resolve("aborted");
@@ -61,6 +67,8 @@ export async function POST(request: NextRequest) {
 			aborted.then(() => ({ kind: "aborted" as const })),
 		]);
 		if (winner.kind === "aborted" || request.signal.aborted) {
+			// A committed allocation can be joined before onAllocated reports its ID.
+			await allocationKnown;
 			const decision = await failUnjoinedInflightPrepare({
 				videoId: input.videoId,
 				revisionId,
@@ -99,6 +107,7 @@ export async function POST(request: NextRequest) {
 			});
 		}
 		if (request.signal.aborted) {
+			await allocationKnown;
 			const decision = await failUnjoinedInflightPrepare({
 				videoId: input.videoId,
 				revisionId,
