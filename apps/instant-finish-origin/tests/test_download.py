@@ -327,6 +327,103 @@ class DownloadTests(unittest.TestCase):
                 self.assertEqual((ranged[0], ranged[2]), (206, complete[:16]))
                 self.assertEqual(self.app.download_builds, builds + 1)
 
+    def test_public_repair_start_failure_is_retryable(self) -> None:
+        self._prepare_source(self._write_source())
+        self._prepare_revision()
+        self._wait_ready()
+        dest = self._namespace() / "download.mp4"
+        complete = dest.read_bytes()
+        lib_origin.sidecar_path(dest).unlink()
+        token = grant_mod.mint(GRANT, claims(artifact="download"))
+        path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
+        builds = self.app.download_builds
+        real_start = threading.Thread.start
+
+        def reject_worker(thread):
+            if thread.name == "revision-download":
+                raise RuntimeError("cannot start new thread")
+            return real_start(thread)
+
+        try:
+            with patch.object(threading.Thread, "start", reject_worker):
+                status, headers, body = self._req(path)
+                self.assertEqual((status, headers["Content-Type"], REV in self.app._downloads),
+                                 (202, "application/json", False))
+                self.assertEqual(json.loads(body), {"status": "unavailable"})
+                with self.assertRaises(RuntimeError):
+                    self.app._request_download(REV)
+                self.assertNotIn(REV, self.app._downloads)
+            self.assertEqual(self.app.download_builds, builds)
+            self.assertEqual(self._req(path)[0], 202)
+            self.app.drain_downloads(5)
+            self.assertEqual(self.app.download_builds, builds + 1)
+            status, _, body = self._req(path)
+            self.assertEqual((status, body), (200, complete))
+        finally:
+            job = self.app._downloads.get(REV)
+            if job is not None and job.thread is not None and job.thread.ident is None:
+                self.app._downloads.pop(REV)
+
+    def test_public_repair_store_failure_stays_unavailable(self) -> None:
+        self._prepare_source(self._write_source())
+        self._prepare_revision()
+        self._wait_ready()
+        lib_origin.sidecar_path(self._namespace() / "download.mp4").unlink()
+        token = grant_mod.mint(GRANT, claims(artifact="download"))
+        path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
+        builds = self.app.download_builds
+        with patch.object(self.store, "revision", side_effect=[self.store.revision(REV), OSError("store unavailable")]):
+            status, headers, body = self._req(path)
+        self.assertEqual((status, headers["Content-Type"]), (202, "application/json"))
+        self.assertEqual(json.loads(body), {"status": "unavailable"})
+        self.assertEqual(self.app.download_builds, builds)
+
+    def test_public_repair_completion_straddling_requests_start_once(self) -> None:
+        self._prepare_source(self._write_source())
+        self._prepare_revision()
+        self._wait_ready()
+        dest = self._namespace() / "download.mp4"
+        side = lib_origin.sidecar_path(dest)
+        complete = dest.read_bytes()
+        side.unlink()
+        token = grant_mod.mint(GRANT, claims(artifact="download"))
+        path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
+        builds = self.app.download_builds
+        entered = threading.Event()
+        real_remux, real_hold = server.remux_download, lib_origin.begin_download_hold
+
+        def pause_remux(*args):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(self.release.wait(5))
+            return real_remux(*args)
+
+        def complete_before_lock(*args):
+            slot = real_hold(*args)
+            if slot is None and entered.is_set() and not self.release.is_set():
+                self.release.set()
+                self.app.drain_downloads(5)
+                self.assertTrue(side.is_file())
+            return slot
+
+        with patch.object(server, "remux_download", side_effect=pause_remux) as remux, patch.object(
+            lib_origin, "begin_download_hold", side_effect=complete_before_lock
+        ):
+            try:
+                self.assertEqual(self._req(path)[0], 202)
+                self.assertTrue(entered.wait(5))
+                first = self.app._downloads[REV]
+                self.assertEqual(self._req(path)[0], 202)
+                self.app.drain_downloads(5)
+                assert first.thread is not None
+                self.assertFalse(first.thread.is_alive())
+                self.assertEqual((self.app.download_builds - builds, remux.call_count), (1, 1))
+                status, _, body = self._req(path)
+                self.assertEqual((status, body), (200, complete))
+            finally:
+                self.release.set()
+                self.app.drain_downloads(5)
+
     def test_failure_logs_one_line(self) -> None:
         self._write_source()
         self._prepare_source(f"owner/{VIDEO}/source/original.mp4")
