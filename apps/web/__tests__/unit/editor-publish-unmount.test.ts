@@ -441,6 +441,26 @@ describe("editor publish unmount", () => {
 		}
 	});
 
+	it("does not prepare an unchanged cut list when the editor opens", async () => {
+		vi.useFakeTimers();
+		try {
+			await act(async () => {
+				root.render(editorElement(createIdentityEditSpec(DURATION)));
+			});
+			for (let attempt = 0; attempt < 20 && !doneButton(); attempt++) {
+				await flush();
+			}
+			expect(doneButton()).toBeTruthy();
+			expect(harness.instant).toHaveBeenCalled();
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(SETTLE_PREPARE_DEBOUNCE_MS * 3);
+			});
+			expect(harness.post).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("retries relocation-pending prepare while editing and stops after READY", async () => {
 		vi.useFakeTimers();
 		try {

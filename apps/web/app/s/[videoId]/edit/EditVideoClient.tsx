@@ -1383,7 +1383,8 @@ export function EditVideoClient({
 	}, [video.id, video.ownerId]);
 
 	useEffect(() => {
-		if (!instantFinish?.enabled || isSaving) return;
+		// Done never publishes an unchanged cut list, so preparing one is wasted work.
+		if (!instantFinish?.enabled || isSaving || !hasTimelineChanges) return;
 		const spec = editSpec;
 		const key = prepareSpecKey(normalizeVideoEditSpec(spec));
 		const once = prepareOnceRef.current;
@@ -1509,7 +1510,14 @@ export function EditVideoClient({
 			}
 			settleTimerRef.current = null;
 		};
-	}, [editSpec, initialEditSpec, instantFinish?.enabled, isSaving, video.id]);
+	}, [
+		editSpec,
+		hasTimelineChanges,
+		initialEditSpec,
+		instantFinish?.enabled,
+		isSaving,
+		video.id,
+	]);
 
 	const handleDone = useCallback(async () => {
 		// Publish prepares if needed; join only work already started while editing.
