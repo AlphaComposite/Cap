@@ -1366,6 +1366,7 @@ describe("transcribeVideoWorkflow", () => {
 	});
 
 	it("does not select a recording whose selector is bound during the edit lookup", async () => {
+		// Later steps read video_edits too; binding there must not select this run either.
 		state.onEditLookup = () => {
 			state.speakerLabels = true;
 		};
@@ -1374,7 +1375,8 @@ describe("transcribeVideoWorkflow", () => {
 			videoId: "video-123",
 			userId: "user-456",
 			aiGenerationEnabled: false,
-		}).catch(() => undefined);
+		});
+		expect(mocks.transcribe).toHaveBeenCalledTimes(1);
 		expect(mocks.submit).not.toHaveBeenCalled();
 		expect(state.claim).toBeNull();
 	});
