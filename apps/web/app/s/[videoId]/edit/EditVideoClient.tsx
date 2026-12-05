@@ -1384,6 +1384,18 @@ export function EditVideoClient({
 
 	useEffect(() => {
 		if (!instantFinish?.enabled || isSaving) return;
+		if (!hasTimelineChanges) {
+			// Done never publishes an unchanged cut list, so none is prepared here.
+			// Still drop a prepare left over from an undone cut, so a redo arms afresh.
+			prepareOnceRef.current.forgetIfDifferent("");
+			settleRequestRef.current = nextSettlePrepare(
+				settlePrepareRef.current,
+				settleRequestRef.current,
+			).requestId;
+			settlePrepareRef.current = null;
+			prepareTrackRef.current = null;
+			return;
+		}
 		const spec = editSpec;
 		const key = prepareSpecKey(normalizeVideoEditSpec(spec));
 		const once = prepareOnceRef.current;
@@ -1509,7 +1521,14 @@ export function EditVideoClient({
 			}
 			settleTimerRef.current = null;
 		};
-	}, [editSpec, initialEditSpec, instantFinish?.enabled, isSaving, video.id]);
+	}, [
+		editSpec,
+		hasTimelineChanges,
+		initialEditSpec,
+		instantFinish?.enabled,
+		isSaving,
+		video.id,
+	]);
 
 	const handleDone = useCallback(async () => {
 		// Publish prepares if needed; join only work already started while editing.
