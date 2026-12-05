@@ -1109,6 +1109,7 @@ class OriginApp:
         try:
             body = self._open_download_media(snap)
             if body is None:
+                self._request_download(revision_id, automatic=True)
                 return self._json(202, {"status": "unavailable"})
             if self.before_send is not None:
                 self.before_send(snap)

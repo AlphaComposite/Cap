@@ -160,7 +160,7 @@ class DownloadReuseTests(unittest.TestCase):
         snap = {"revision": row}
         match = re.match(server.MEDIA_RE, f"/media/{row.video_id}/r/{row.revision_id}/download.mp4")
         assert match is not None
-        with patch.object(app, "_origin_for", return_value=self.origin):
+        with patch.object(app, "_origin_for", return_value=self.origin), patch("server.threading.Thread.start"):
             for warm in (False, True):
                 with self.subTest(warm=warm):
                     self.build()

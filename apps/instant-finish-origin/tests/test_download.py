@@ -270,6 +270,63 @@ class DownloadTests(unittest.TestCase):
         duration = float(probe.stdout.decode().strip())
         self.assertAlmostEqual(duration, expected, delta=0.2)
 
+    def test_public_reader_rebuilds_sidecarless_download_once(self) -> None:
+        self._write_source()
+        self._prepare_source(f"owner/{VIDEO}/source/original.mp4")
+        self._prepare_revision()
+        self._wait_ready()
+        dest = self._namespace() / "download.mp4"
+        side = lib_origin.sidecar_path(dest)
+        complete = dest.read_bytes()
+        self.assertIn(b"ftyp", complete)
+        token = grant_mod.mint(GRANT, claims(artifact="download"))
+        path = f"/media/{VIDEO}/r/{REV}/download.mp4?t={token}"
+        playback = grant_mod.mint(GRANT, claims())
+        for case, payload in (("legacy", complete), ("corrupt", b"x" * len(complete)), ("truncated", complete[:7])):
+            with self.subTest(case=case):
+                dest.write_bytes(payload)
+                side.unlink(missing_ok=True)
+                builds = self.app.download_builds
+                self.release.clear()
+                entered = threading.Event()
+
+                def gate() -> None:
+                    entered.set()
+                    self.release.wait(10)
+
+                self.app.download_gate = gate
+                try:
+                    self.assertEqual(self._req(path.split("?")[0])[0], 401)
+                    self.assertEqual(self._req(f"/media/{VIDEO}/r/{REV}/download.mp4?t={playback}")[0], 403)
+                    self.assertEqual(self.app.download_builds, builds)
+                    status, _, body = self._req(path)
+                    self.assertEqual(status, 202)
+                    self.assertEqual(json.loads(body), {"status": "unavailable"})
+                    self.assertTrue(entered.wait(2), "public reader did not start a rebuild")
+                    job = self.app._downloads[REV]
+                    assert job.thread is not None
+                    for method, headers in (("GET", {}), ("GET", {"Range": "bytes=0-15"}), ("HEAD", {})):
+                        self.assertEqual(self._req(path, method=method, headers=headers)[0], 202)
+                        self.assertIs(self.app._downloads[REV], job)
+                        self.assertTrue(job.thread.is_alive())
+                    self.assertFalse(side.exists())
+                    self.assertEqual(dest.read_bytes(), payload)
+                    self.assertEqual(self.app.download_builds, builds)
+                finally:
+                    self.release.set()
+                    self.app.drain_downloads(10)
+                self.assertFalse(job.failed)
+                self.assertFalse(job.thread.is_alive())
+                self.assertEqual(self.app.download_builds, builds + 1)
+                record = json.loads(side.read_text())
+                self.assertEqual(record["sha256"], hashlib.sha256(dest.read_bytes()).hexdigest())
+                status, _, body = self._req(path)
+                self.assertEqual(status, 200)
+                self.assertEqual(body, complete)
+                ranged = self._req(path, headers={"Range": "bytes=0-15"})
+                self.assertEqual((ranged[0], ranged[2]), (206, complete[:16]))
+                self.assertEqual(self.app.download_builds, builds + 1)
+
     def test_failure_logs_one_line(self) -> None:
         self._write_source()
         self._prepare_source(f"owner/{VIDEO}/source/original.mp4")
