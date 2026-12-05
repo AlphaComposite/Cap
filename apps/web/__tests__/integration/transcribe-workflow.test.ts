@@ -61,6 +61,7 @@ const state = vi.hoisted(() => ({
 	realHttp: false,
 	audio: Buffer.alloc(8),
 	editRows: [] as unknown[],
+	onEditLookup: null as null | (() => void),
 	speakerLabels: false,
 	since: undefined as string | undefined,
 	claim: null as Record<string, unknown> | null,
@@ -191,7 +192,12 @@ vi.mock("@cap/database", () => ({
 						};
 					}
 					if (table === schemaMocks.videoEdits) {
-						return { where: async () => state.editRows };
+						return {
+							where: async () => {
+								state.onEditLookup?.();
+								return state.editRows;
+							},
+						};
 					}
 					return {
 						leftJoin: () => ({
@@ -606,6 +612,7 @@ describe("transcribeVideoWorkflow", () => {
 		videoRow.storageIntegrationId = null;
 		videoRow.settings = null;
 		state.editRows = [];
+		state.onEditLookup = null;
 		state.since = undefined;
 		state.speakerLabels = false;
 		mocks.submit.mockReset();
@@ -1356,6 +1363,20 @@ describe("transcribeVideoWorkflow", () => {
 			expect.stringContaining("<v cap-speaker-A>"),
 			expect.anything(),
 		);
+	});
+
+	it("does not select a recording whose selector is bound during the edit lookup", async () => {
+		state.onEditLookup = () => {
+			state.speakerLabels = true;
+		};
+		const { transcribeVideoWorkflow } = await import("@/workflows/transcribe");
+		await transcribeVideoWorkflow({
+			videoId: "video-123",
+			userId: "user-456",
+			aiGenerationEnabled: false,
+		}).catch(() => undefined);
+		expect(mocks.submit).not.toHaveBeenCalled();
+		expect(state.claim).toBeNull();
 	});
 
 	it("transcribes an edited post-cutoff recording on the ordinary path", async () => {

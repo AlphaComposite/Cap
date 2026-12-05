@@ -60,6 +60,7 @@ import {
 	bindSpeakerLabelAudio,
 	hasLegacyTranscriptAdmission,
 	isSpeakerLabelCanary,
+	isSpeakerLabelCompletedSource,
 	loadSpeakerLabelClaim,
 	loadSpeakerLabelSource,
 	persistSpeakerLabelId,
@@ -400,10 +401,13 @@ async function validateVideo(
 		result.video.settings?.disableTranscript ??
 		result.orgSettings?.disableTranscript ??
 		false;
+	// Sample the selector before awaiting anything: one bound mid-validation must not select this run.
 	const selected =
 		!earlyFromSegments &&
-		isSpeakerLabelCanary({
-			...result.video,
+		isSpeakerLabelCanary(result.video) &&
+		isSpeakerLabelCompletedSource({
+			sourceType: result.video.source?.type,
+			liveTranscript: result.video.metadata?.liveTranscript,
 			edited: (
 				await db()
 					.select({ videoId: videoEdits.videoId })
