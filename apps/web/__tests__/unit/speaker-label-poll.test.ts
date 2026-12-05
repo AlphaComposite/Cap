@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
 	isSpeakerLabelCanary,
+	isSpeakerLabelCompletedSource,
 	loadSpeakerLabelClaim,
 	loadSpeakerLabelSource,
 	pollSpeakerLabelTranscript,
@@ -55,6 +56,7 @@ it("limits selection to the named owner, new video, and cutoff", () => {
 		id: claim.videoId,
 		ownerId: claim.ownerId,
 		createdAt: new Date(),
+		source: { type: "webMP4" },
 	};
 	expect(isSpeakerLabelCanary(video)).toBe(false);
 	env.selection = `${claim.ownerId}/${claim.videoId}/${Date.now()}`;
@@ -65,6 +67,10 @@ it("limits selection to the named owner, new video, and cutoff", () => {
 	expect(isSpeakerLabelCanary({ ...video, id: "another-video" })).toBe(false);
 	expect(
 		isSpeakerLabelCanary({ ...video, createdAt: new Date(Date.now() - 1) }),
+	).toBe(false);
+	expect(isSpeakerLabelCanary({ ...video, edited: 1 })).toBe(false);
+	expect(
+		isSpeakerLabelCanary({ ...video, source: { type: "desktopMP4" } }),
 	).toBe(false);
 	env.selection = `${claim.ownerId}/${claim.videoId}/${Date.now() - 3_600_001}`;
 	expect(isSpeakerLabelCanary(video)).toBe(false);
@@ -88,6 +94,13 @@ it("labels new browser recordings after the production cutoff, never older or un
 	).toBe(false);
 	for (const type of ["desktopMP4", "desktopSegments", "local"]) {
 		expect(
+			isSpeakerLabelCompletedSource({
+				sourceType: type,
+				liveTranscript: null,
+				edited: 0,
+			}),
+		).toBe(false);
+		expect(
 			isSpeakerLabelCanary({
 				...video,
 				source: { type },
@@ -102,8 +115,41 @@ it("labels new browser recordings after the production cutoff, never older or un
 			createdAt: new Date(),
 		}),
 	).toBe(false);
+	expect(
+		isSpeakerLabelCanary({ ...video, createdAt: new Date(), edited: 1 }),
+	).toBe(false);
 	env.since = undefined;
 	expect(isSpeakerLabelCanary({ ...video, createdAt: new Date() })).toBe(false);
+});
+
+it("rejects loader sources the cutoff predicate would also reject", async () => {
+	const source = {
+		...claim,
+		sourceKey: `private/source/${claim.videoId}/original`,
+		sourceType: "webMP4" as unknown,
+		transcriptionStatus: null,
+		liveTranscript: null as unknown,
+		edited: 0 as unknown,
+		uploadPhase: null,
+	};
+	const load = (row: typeof source) =>
+		loadSpeakerLabelSource(claim.videoId, claim.ownerId, {
+			execute: vi.fn().mockResolvedValue([[row]]),
+		});
+	await expect(load(source)).resolves.toMatchObject({
+		sourceKey: source.sourceKey,
+	});
+	for (const type of ["desktopMP4", "desktopSegments", "local"]) {
+		await expect(load({ ...source, sourceType: type })).rejects.toThrow(
+			"completed original source unavailable",
+		);
+	}
+	await expect(
+		load({ ...source, liveTranscript: { status: "active" } }),
+	).rejects.toThrow("completed original source unavailable");
+	await expect(load({ ...source, edited: 1 })).rejects.toThrow(
+		"completed original source unavailable",
+	);
 });
 
 it.each(["queued", "processing"])(
@@ -153,7 +199,7 @@ it.each(["4", "Wed, 25 Nov 2026 08:00:04 GMT"])(
 	},
 );
 
-it.each([429, 503])(
+it.each([408, 429, 503])(
 	"stops retrying HTTP %s at the durable deadline",
 	async (status) => {
 		const fetcher = vi.fn(async () => new Response("retry", { status }));

@@ -209,6 +209,7 @@ jobs:
         shell: bash
         env:
           CAP_SYNC_MATRIX_REPORT: ${{ github.workspace }}/sync-matrix-${{ matrix.runner }}.json
+          CAP_SYNC_MATRIX_SEED: "24301"
           CAP_SYNC_MATRIX_RANDOM_CASES: ${{ github.event_name == 'schedule' && '40' || '6' }}
         run: |
           cargo test --locked -p cap-recording --test sync_matrix -- --nocapture

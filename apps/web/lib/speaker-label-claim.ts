@@ -7,10 +7,12 @@ import type { AiGenerationLanguage } from "@cap/web-domain";
 import { sql } from "drizzle-orm";
 import { FatalError, RetryableError } from "workflow";
 import { z } from "zod";
+import { isTransientHttpStatus } from "@/lib/http-status";
 
 export const SPEAKER_LABEL_JOB = "speaker-label-submit";
 const LEGACY_TRANSCRIPT_JOB = "legacy-transcript-submit";
 export const SPEAKER_LABEL_DEADLINE_MS = 20 * 60 * 1000;
+export const SPEAKER_LABEL_COMPLETED_SOURCE_TYPE = "webMP4";
 
 const bindingSchema = z.object({
 	videoId: z.string().min(1),
@@ -145,20 +147,36 @@ function speakerLabelSelection() {
 	return selection;
 }
 
+export function isSpeakerLabelCompletedSource(source: {
+	sourceType?: unknown;
+	liveTranscript?: unknown;
+	edited?: unknown;
+}): boolean {
+	return (
+		source.sourceType === SPEAKER_LABEL_COMPLETED_SOURCE_TYPE &&
+		source.liveTranscript == null &&
+		Number(source.edited ?? 0) === 0
+	);
+}
+
 export function isSpeakerLabelCanary(video: {
 	id: string;
 	ownerId: string;
 	createdAt: Date;
 	source?: { type?: string } | null;
 	metadata?: { liveTranscript?: unknown } | null;
+	edited?: unknown;
 }): boolean {
-	// The cutoff selects only sources loadSpeakerLabelSource can label; others keep ordinary transcription.
+	const completed = isSpeakerLabelCompletedSource({
+		sourceType: video.source?.type,
+		liveTranscript: video.metadata?.liveTranscript,
+		edited: video.edited,
+	});
 	const labelsSince = serverEnv().CAP_TRANSCRIPT_SPEAKER_LABELS_SINCE;
 	if (
 		labelsSince &&
 		video.createdAt.getTime() >= Number(labelsSince) &&
-		video.source?.type === "webMP4" &&
-		video.metadata?.liveTranscript == null
+		completed
 	)
 		return true;
 	const selection = speakerLabelSelection();
@@ -169,7 +187,8 @@ export function isSpeakerLabelCanary(video: {
 		videoId === video.id &&
 		Number(since) >= Date.now() - 60 * 60 * 1000 &&
 		video.createdAt.getTime() >= Number(since) &&
-		video.createdAt.getTime() <= Date.now()
+		video.createdAt.getTime() <= Date.now() &&
+		completed
 	);
 }
 
@@ -256,9 +275,12 @@ export async function loadSpeakerLabelSource(
 	}
 	const parsed = bindingSchema.safeParse(source);
 	if (
-		source?.sourceType !== "webMP4" ||
-		source.liveTranscript != null ||
-		Number(source.edited) !== 0
+		source == null ||
+		!isSpeakerLabelCompletedSource({
+			sourceType: source.sourceType,
+			liveTranscript: source.liveTranscript,
+			edited: source.edited,
+		})
 	) {
 		throw new FatalError("Speaker-label completed original source unavailable");
 	}
@@ -632,7 +654,7 @@ export async function pollSpeakerLabelTranscript(claim: SpeakerLabelClaim) {
 			) {
 				return parsed.data;
 			}
-		} else if (response.status === 429 || response.status >= 500) {
+		} else if (isTransientHttpStatus(response.status)) {
 			const retryAfter = response.headers.get("Retry-After");
 			const seconds = retryAfter === null ? Number.NaN : Number(retryAfter);
 			const delay = Number.isFinite(seconds)

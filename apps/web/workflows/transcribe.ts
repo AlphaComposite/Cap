@@ -400,16 +400,17 @@ async function validateVideo(
 		result.video.settings?.disableTranscript ??
 		result.orgSettings?.disableTranscript ??
 		false;
-	// Edited recordings have no completed-original label source; they keep ordinary transcription.
 	const selected =
 		!earlyFromSegments &&
-		isSpeakerLabelCanary(result.video) &&
-		(
-			await db()
-				.select({ videoId: videoEdits.videoId })
-				.from(videoEdits)
-				.where(eq(videoEdits.videoId, videoId as Video.VideoId))
-		).length === 0;
+		isSpeakerLabelCanary({
+			...result.video,
+			edited: (
+				await db()
+					.select({ videoId: videoEdits.videoId })
+					.from(videoEdits)
+					.where(eq(videoEdits.videoId, videoId as Video.VideoId))
+			).length,
+		});
 	const legacyAdmission =
 		selected && (await hasLegacyTranscriptAdmission(videoId));
 	let existingClaim = await loadSpeakerLabelClaim(videoId);
