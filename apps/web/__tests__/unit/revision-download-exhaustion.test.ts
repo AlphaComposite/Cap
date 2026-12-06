@@ -407,6 +407,56 @@ describe("revision download exhaustion", () => {
 		}
 	});
 
+	it("does not reclaim a failed download until the full backoff after failure", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			const start = 1_000_000;
+			const failedAt = start + 3_500;
+			const dueAt = failedAt + 2_000;
+			vi.setSystemTime(start);
+			const artifact: Artifact = {
+				revisionId: "rev-backoff",
+				videoId: "vid-backoff",
+				state: "PENDING",
+				attempts: 0,
+				heartbeatAt: null,
+				current: true,
+			};
+			const jobs: Job[] = [];
+			const database = workerDb([artifact], jobs, []);
+			const requestDownload = vi
+				.fn(async () => ({ status: 202 }))
+				.mockImplementationOnce(async () => {
+					vi.setSystemTime(failedAt);
+					throw new Error("Download upload retries exhausted");
+				});
+			const origin = {
+				prepareRevision: vi.fn(),
+				selectFrames: vi.fn(),
+				fetchArtifact: vi.fn(),
+				requestDownload,
+			};
+
+			await sweepRevisionDownloads(database, { origin, limit: 2 });
+			expect(requestDownload).toHaveBeenCalledOnce();
+			expect(jobs[0]?.payload).toMatchObject({
+				attempts: 1,
+				notBeforeMs: dueAt,
+				leaseToken: null,
+			});
+
+			vi.setSystemTime(dueAt - 1);
+			await sweepRevisionDownloads(database, { origin, limit: 1 });
+			expect(requestDownload).toHaveBeenCalledOnce();
+
+			vi.setSystemTime(dueAt);
+			await sweepRevisionDownloads(database, { origin, limit: 1 });
+			expect(requestDownload).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it.each(["PENDING", "READY"] as const)(
 		"caps repeated full 202 poll rounds while preserving local %s",
 		async (state) => {
