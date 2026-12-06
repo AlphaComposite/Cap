@@ -365,6 +365,7 @@ async function finishDownload(
 	claimed: { id: number; payload: DownloadPayload; leaseToken: string },
 	origin: OriginClient,
 	stamp: Date,
+	now?: Date,
 ) {
 	if (!(await leaseHeld(database, claimed.id, claimed.leaseToken))) return;
 	const current = await publicationPointsAt(database, claimed.payload);
@@ -462,6 +463,7 @@ async function finishDownload(
 		});
 		status = 500;
 	}
+	const finishedAt = now ?? new Date();
 	// Encode-busy is raised only by the origin's slot wait, never by a broken
 	// export, so an all-busy round cannot hide a real failure.
 	const hardFailure =
@@ -472,7 +474,7 @@ async function finishDownload(
 		originStatus: status,
 		failures,
 		polls,
-		nowMs: stamp.getTime(),
+		nowMs: (status === 202 ? stamp : finishedAt).getTime(),
 	});
 	if (plan.action === "ready") {
 		return;
@@ -499,7 +501,7 @@ async function finishDownload(
 								claimed.payload.revisionId,
 							),
 						}),
-				heartbeatAt: stamp,
+				heartbeatAt: plan.action === "yield" ? stamp : finishedAt,
 				leaseUntil: null,
 			})
 			.where(
@@ -695,7 +697,7 @@ export async function drainRevisionDownloads(
 		try {
 			const claimed = await claimDueDownload(app, input.now ?? new Date());
 			if (!claimed) return;
-			await finishDownload(app, claimed, input.origin, stamp);
+			await finishDownload(app, claimed, input.origin, stamp, input.now);
 		} catch (error) {
 			alertRevisionDownloadFailure({
 				videoId: "unknown",

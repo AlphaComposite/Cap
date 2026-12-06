@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { mkdtemp, open, statfs } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import {
 	AbortMultipartUploadCommand,
@@ -12,6 +14,15 @@ import {
 } from "@aws-sdk/client-s3";
 import { describe, expect, it, vi } from "vitest";
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const fs = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...fs,
+		mkdtemp: vi.fn(fs.mkdtemp),
+		open: vi.fn(fs.open),
+		statfs: vi.fn(async () => ({ bavail: 4 * 1024 * 1024, bsize: 4096 })),
+	};
+});
 vi.mock("@/lib/instant-finish-source-relocate", () => ({
 	runtimeS3Client: () => {
 		throw new Error("Unexpected runtime storage");
@@ -57,6 +68,7 @@ function origin(
 	advertisedSize = bytes.length,
 	headerPatch: Record<string, string> = {},
 	chunkBytes = 65536,
+	writeTimeoutMs?: number,
 ): OriginClient {
 	return {
 		prepareRevision: vi.fn(),
@@ -64,6 +76,7 @@ function origin(
 		fetchArtifact: vi.fn(),
 		streamDownload: async () => {
 			let offset = 0;
+			let writeTimeout: ReturnType<typeof setTimeout> | undefined;
 			return {
 				status: 200,
 				headers: new Headers({
@@ -78,12 +91,20 @@ function origin(
 				body: new ReadableStream(
 					{
 						pull(stream) {
+							clearTimeout(writeTimeout);
 							if (offset >= bytes.length) {
 								stream.close();
 								return;
 							}
 							stream.enqueue(bytes.subarray(offset, offset + chunkBytes));
 							offset += chunkBytes;
+							if (writeTimeoutMs !== undefined && offset < bytes.length)
+								writeTimeout = setTimeout(() => {
+									stream.error(new Error("OriginWriteTimeout"));
+								}, writeTimeoutMs);
+						},
+						cancel() {
+							clearTimeout(writeTimeout);
 						},
 					},
 					{ highWaterMark: 0 },
@@ -196,6 +217,21 @@ async function persist(backend = store(), source = origin()) {
 }
 
 describe("immutable verified edited artifacts", () => {
+	it("refuses to spool a multipart MP4 without scratch space for the reserve", async () => {
+		vi.mocked(statfs, { partial: true }).mockResolvedValueOnce({
+			bavail: (10 * 1024 ** 3) / 4096,
+			bsize: 4096,
+		});
+		const backend = store();
+		const bytes = Buffer.alloc(8 * 1024 * 1024 + 1);
+		await expect(persist(backend, origin(bytes))).rejects.toMatchObject({
+			name: "DownloadScratchSpaceLow",
+		});
+		expect(statfs).toHaveBeenCalledWith(tmpdir());
+		expect(backend.commands).toHaveLength(0);
+		expect(mkdtemp).not.toHaveBeenCalled();
+		expect(open).not.toHaveBeenCalled();
+	});
 	it.each([
 		{ name: "InternalError", $metadata: { httpStatusCode: 500 } },
 		{ name: "ServiceUnavailable" },
@@ -239,6 +275,55 @@ describe("immutable verified edited artifacts", () => {
 				(command) => command instanceof AbortMultipartUploadCommand,
 			),
 		).toBe(false);
+	});
+	it("verifies the entire MP4 when a part failure outlasts the origin write timeout", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const writeTimeoutMs = 10_000;
+			const partBytes = 8 * 1024 * 1024;
+			const bytes = Buffer.alloc(partBytes + 123, 7);
+			bytes.fill(9, partBytes);
+			const source = origin(bytes, bytes.length, {}, 65536, writeTimeoutMs);
+			const streamDownload = vi.fn(source.streamDownload);
+			const requestDownload = vi.fn();
+			let stalled = false;
+			const backend = store({
+				uploadError: () => {
+					if (stalled) return;
+					stalled = true;
+					vi.advanceTimersByTime(writeTimeoutMs + 1);
+					return { $metadata: { httpStatusCode: 503 } };
+				},
+			});
+			const result = await persist(backend, {
+				...source,
+				streamDownload,
+				requestDownload,
+			});
+			expect(result).toMatchObject({
+				validation: "verified",
+				versionId: "version-1",
+				sha256: createHash("sha256").update(bytes).digest("hex"),
+				size: bytes.length,
+			});
+			expect(backend.versions.size).toBe(1);
+			expect(backend.versions.get(result.key)?.equals(bytes)).toBe(true);
+			const uploads = backend.commands.filter(
+				(command) => command instanceof UploadPartCommand,
+			);
+			expect(uploads.map((command) => command.input.PartNumber)).toEqual([
+				1, 1, 2,
+			]);
+			expect(
+				backend.commands.filter(
+					(command) => command instanceof CompleteMultipartUploadCommand,
+				),
+			).toHaveLength(1);
+			expect(streamDownload).toHaveBeenCalledOnce();
+			expect(requestDownload).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 	it("replays a bounded small PUT buffer after transient failure", async () => {
 		let failed = false;
