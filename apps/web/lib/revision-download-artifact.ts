@@ -4,6 +4,7 @@ import {
 	mkdtemp,
 	open,
 	rm,
+	statfs,
 	unlink,
 	writeFile,
 } from "node:fs/promises";
@@ -45,8 +46,14 @@ export type DownloadIdentity = Pick<
 export const DOWNLOAD_TRANSFER_MS = 10 * 60 * 1000;
 export const DOWNLOAD_TRANSFER_MAX_MS = 2 * 60 * 60 * 1000;
 const PART_BYTES = 8 * 1024 * 1024;
+// ponytail: Spool ceiling is available space minus 10 GiB for MySQL and the origin cache.
+const DOWNLOAD_SCRATCH_RESERVE_BYTES = 10 * 1024 ** 3;
 const SHA = /^[a-f0-9]{64}$/;
 const NAMESPACE = /^[a-f0-9]{64}(\/[a-f0-9]{64}){3}$/;
+
+class DownloadScratchSpaceLow extends Error {
+	override name = "DownloadScratchSpaceLow";
+}
 
 export function downloadTransferMs(durationSeconds: unknown): number {
 	return typeof durationSeconds === "number" && Number.isFinite(durationSeconds)
@@ -246,7 +253,14 @@ export async function persistRevisionDownload(input: {
 				versionId = uploaded.VersionId;
 			} else {
 				if (!input.artifactName) {
-					spoolDir = await mkdtemp(join(tmpdir(), "cap-download-"));
+					const scratchDir = tmpdir();
+					const { bavail, bsize } = await statfs(scratchDir);
+					input.signal.throwIfAborted();
+					if (bavail * bsize < size + DOWNLOAD_SCRATCH_RESERVE_BYTES)
+						throw new DownloadScratchSpaceLow(
+							"Insufficient space for MP4 spool",
+						);
+					spoolDir = await mkdtemp(join(scratchDir, "cap-download-"));
 					const path = join(spoolDir, "download");
 					spool = await open(path, "wx+", 0o600);
 					await unlink(path);

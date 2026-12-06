@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { mkdtemp, open, statfs } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import {
 	AbortMultipartUploadCommand,
@@ -12,6 +14,15 @@ import {
 } from "@aws-sdk/client-s3";
 import { describe, expect, it, vi } from "vitest";
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const fs = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...fs,
+		mkdtemp: vi.fn(fs.mkdtemp),
+		open: vi.fn(fs.open),
+		statfs: vi.fn(async () => ({ bavail: 4 * 1024 * 1024, bsize: 4096 })),
+	};
+});
 vi.mock("@/lib/instant-finish-source-relocate", () => ({
 	runtimeS3Client: () => {
 		throw new Error("Unexpected runtime storage");
@@ -206,6 +217,21 @@ async function persist(backend = store(), source = origin()) {
 }
 
 describe("immutable verified edited artifacts", () => {
+	it("refuses to spool a multipart MP4 without scratch space for the reserve", async () => {
+		vi.mocked(statfs, { partial: true }).mockResolvedValueOnce({
+			bavail: (10 * 1024 ** 3) / 4096,
+			bsize: 4096,
+		});
+		const backend = store();
+		const bytes = Buffer.alloc(8 * 1024 * 1024 + 1);
+		await expect(persist(backend, origin(bytes))).rejects.toMatchObject({
+			name: "DownloadScratchSpaceLow",
+		});
+		expect(statfs).toHaveBeenCalledWith(tmpdir());
+		expect(backend.commands).toHaveLength(0);
+		expect(mkdtemp).not.toHaveBeenCalled();
+		expect(open).not.toHaveBeenCalled();
+	});
 	it.each([
 		{ name: "InternalError", $metadata: { httpStatusCode: 500 } },
 		{ name: "ServiceUnavailable" },
