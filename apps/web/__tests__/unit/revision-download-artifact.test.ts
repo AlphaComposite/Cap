@@ -57,6 +57,7 @@ function origin(
 	advertisedSize = bytes.length,
 	headerPatch: Record<string, string> = {},
 	chunkBytes = 65536,
+	writeTimeoutMs?: number,
 ): OriginClient {
 	return {
 		prepareRevision: vi.fn(),
@@ -64,6 +65,7 @@ function origin(
 		fetchArtifact: vi.fn(),
 		streamDownload: async () => {
 			let offset = 0;
+			let writeTimeout: ReturnType<typeof setTimeout> | undefined;
 			return {
 				status: 200,
 				headers: new Headers({
@@ -78,12 +80,20 @@ function origin(
 				body: new ReadableStream(
 					{
 						pull(stream) {
+							clearTimeout(writeTimeout);
 							if (offset >= bytes.length) {
 								stream.close();
 								return;
 							}
 							stream.enqueue(bytes.subarray(offset, offset + chunkBytes));
 							offset += chunkBytes;
+							if (writeTimeoutMs !== undefined && offset < bytes.length)
+								writeTimeout = setTimeout(() => {
+									stream.error(new Error("OriginWriteTimeout"));
+								}, writeTimeoutMs);
+						},
+						cancel() {
+							clearTimeout(writeTimeout);
 						},
 					},
 					{ highWaterMark: 0 },
@@ -239,6 +249,55 @@ describe("immutable verified edited artifacts", () => {
 				(command) => command instanceof AbortMultipartUploadCommand,
 			),
 		).toBe(false);
+	});
+	it("verifies the entire MP4 when a part failure outlasts the origin write timeout", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const writeTimeoutMs = 10_000;
+			const partBytes = 8 * 1024 * 1024;
+			const bytes = Buffer.alloc(partBytes + 123, 7);
+			bytes.fill(9, partBytes);
+			const source = origin(bytes, bytes.length, {}, 65536, writeTimeoutMs);
+			const streamDownload = vi.fn(source.streamDownload);
+			const requestDownload = vi.fn();
+			let stalled = false;
+			const backend = store({
+				uploadError: () => {
+					if (stalled) return;
+					stalled = true;
+					vi.advanceTimersByTime(writeTimeoutMs + 1);
+					return { $metadata: { httpStatusCode: 503 } };
+				},
+			});
+			const result = await persist(backend, {
+				...source,
+				streamDownload,
+				requestDownload,
+			});
+			expect(result).toMatchObject({
+				validation: "verified",
+				versionId: "version-1",
+				sha256: createHash("sha256").update(bytes).digest("hex"),
+				size: bytes.length,
+			});
+			expect(backend.versions.size).toBe(1);
+			expect(backend.versions.get(result.key)?.equals(bytes)).toBe(true);
+			const uploads = backend.commands.filter(
+				(command) => command instanceof UploadPartCommand,
+			);
+			expect(uploads.map((command) => command.input.PartNumber)).toEqual([
+				1, 1, 2,
+			]);
+			expect(
+				backend.commands.filter(
+					(command) => command instanceof CompleteMultipartUploadCommand,
+				),
+			).toHaveLength(1);
+			expect(streamDownload).toHaveBeenCalledOnce();
+			expect(requestDownload).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 	it("replays a bounded small PUT buffer after transient failure", async () => {
 		let failed = false;

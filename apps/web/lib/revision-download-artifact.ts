@@ -1,4 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
+import {
+	type FileHandle,
+	mkdtemp,
+	open,
+	rm,
+	unlink,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { addAbortSignal, type Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -205,6 +215,8 @@ export async function persistRevisionDownload(input: {
 			if (count !== size) throw new Error("DownloadLengthMismatch");
 			ended = true;
 		};
+		let spoolDir: string | undefined;
+		let spool: FileHandle | undefined;
 		let uploadId: string | undefined;
 		let versionId: string | undefined;
 		const parts: { ETag: string; PartNumber: number }[] = [];
@@ -233,6 +245,13 @@ export async function persistRevisionDownload(input: {
 				if (!ended) throw new Error("DownloadUploadIncomplete");
 				versionId = uploaded.VersionId;
 			} else {
+				if (!input.artifactName) {
+					spoolDir = await mkdtemp(join(tmpdir(), "cap-download-"));
+					const path = join(spoolDir, "download");
+					spool = await open(path, "wx+", 0o600);
+					await unlink(path);
+					await writeFile(spool, chunks(), { signal: input.signal });
+				}
 				const created = await client.send(
 					new CreateMultipartUploadCommand({
 						Bucket: bucket,
@@ -247,7 +266,13 @@ export async function persistRevisionDownload(input: {
 				if (!uploadId) throw new Error("DownloadMultipartIdentityMissing");
 				let part = Buffer.alloc(PART_BYTES);
 				let used = 0;
-				for await (const value of chunks()) {
+				let remaining = size;
+				const source: AsyncIterable<Uint8Array> = spool
+					? spool.createReadStream({ start: 0, signal: input.signal })
+					: chunks();
+				for await (const value of source) {
+					if (value.byteLength > remaining)
+						throw new Error("DownloadLengthMismatch");
 					let offset = 0;
 					while (offset < value.byteLength) {
 						const copied = Math.min(
@@ -257,6 +282,7 @@ export async function persistRevisionDownload(input: {
 						part.set(value.subarray(offset, offset + copied), used);
 						used += copied;
 						offset += copied;
+						remaining -= copied;
 						if (used === part.length && uploadId) {
 							const PartNumber = parts.length + 1;
 							const uploaded = await retryDownloadUpload(
@@ -277,15 +303,11 @@ export async function persistRevisionDownload(input: {
 							if (!uploaded.ETag) throw new Error("DownloadPartReceiptMissing");
 							parts.push({ ETag: uploaded.ETag, PartNumber });
 							used = 0;
-							part = Buffer.alloc(
-								Math.min(
-									PART_BYTES,
-									size - (count - value.byteLength + offset),
-								),
-							);
+							part = Buffer.alloc(Math.min(PART_BYTES, remaining));
 						}
 					}
 				}
+				if (remaining !== 0) throw new Error("DownloadLengthMismatch");
 				const completed = await client.send(
 					new CompleteMultipartUploadCommand({
 						Bucket: bucket,
@@ -302,6 +324,9 @@ export async function persistRevisionDownload(input: {
 			input.signal.removeEventListener("abort", cancelOrigin);
 			await reader.cancel().catch(() => {});
 			reader.releaseLock();
+			await spool?.close().catch(() => {});
+			if (spoolDir)
+				await rm(spoolDir, { recursive: true, force: true }).catch(() => {});
 			if (uploadId) {
 				await client
 					.send(
