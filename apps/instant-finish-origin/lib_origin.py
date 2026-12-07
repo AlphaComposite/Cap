@@ -889,7 +889,6 @@ def reset_process_state() -> None:
     close_source()
     lib_audio.reset_aac_pool()
     lib_audio.clear_sha_cache()
-    lib_audio.clear_presentation_cache()
     clear_mezz_index_cache()
     reset_revision_encodes()
     with _WARM_LOCK:

@@ -28,7 +28,6 @@ class SilentSourceTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
         lib_audio.clear_sha_cache()
-        lib_audio.clear_presentation_cache()
 
     def test_silent_source_gets_full_length_silent_presentation(self) -> None:
         src = _video_only(self.tmp / "original.mp4")

@@ -6,7 +6,7 @@ kept video frames, placed on the cumulative kept-frame sample grid.
 Windowed ffmpeg -ss is not used: on the real source the exact slice is in
 the seek output, but the lead is not a function of packet PTS (loud gap at
 seek 7037476, true lead 548, PTS formula 528, span error 0.62). The eager
-full-file decode is that presentation timeline. A request only slices it.
+full-file decode is that presentation timeline.
 """
 from __future__ import annotations
 
@@ -133,11 +133,6 @@ _SHA: dict[str, str] = {}
 
 def clear_sha_cache() -> None:
     _SHA.clear()
-
-
-def clear_presentation_cache() -> None:
-    _PCM.clear()
-    _PCM_RECORD.clear()
 
 
 def _sha256(path: Path) -> str:
@@ -375,13 +370,19 @@ def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | No
     return record
 
 
-def prepare_presentation(source: Path) -> dict:
-    """One full-file decode. Sample i is presentation time i/SR. Not a request path.
+_PRESENTATION_LOCKS = tuple(threading.RLock() for _ in range(64))
 
-    Editor-open reuses the PCM when its prep record is still bound to this source
-    sha. POST /internal/sources/{videoId}/prepare at upload time is what should
-    populate it; editor-open remains the fallback.
-    """
+
+def source_cache_lock(source: Path):
+    return _PRESENTATION_LOCKS[hash(source.parent.resolve()) % len(_PRESENTATION_LOCKS)]
+
+
+def prepare_presentation(source: Path) -> dict:
+    with source_cache_lock(source):
+        return _prepare_presentation(source)
+
+
+def _prepare_presentation(source: Path) -> dict:
     dest = presentation_pcm_path(source)
     meta = presentation_meta_path(source)
     source_sha = _sha256(source)
@@ -393,10 +394,10 @@ def prepare_presentation(source: Path) -> dict:
     rate = probe_audio_rate(source)
     policy = audio_rate_policy(rate)
     started = time.perf_counter()
-    dest = presentation_pcm_path(source)
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if dest.exists():
         dest.unlink()
+    meta.unlink(missing_ok=True)
     result = subprocess.run(
         [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
@@ -430,31 +431,23 @@ def prepare_presentation(source: Path) -> dict:
     return record
 
 
-_PCM: dict[str, np.ndarray] = {}
-_PCM_RECORD: dict[str, dict] = {}
-
-
 def load_presentation(source: Path) -> tuple[np.ndarray, dict]:
+    with source_cache_lock(source):
+        return _load_presentation(source)
+
+
+def _load_presentation(source: Path) -> tuple[np.ndarray, dict]:
     meta_path = presentation_meta_path(source)
     dest = presentation_pcm_path(source)
-    key = str(dest)
-    cached = _PCM.get(key)
-    record = _PCM_RECORD.get(key)
-    if cached is not None and record is not None:
-        return cached, record
     if not dest.is_file() or not meta_path.is_file():
-        raise RuntimeError(f"presentation pcm missing for {source}; prepare it before serving")
+        _prepare_presentation(source)
     record = json.loads(meta_path.read_text())
     source_sha = _sha256(source)
     if record.get("source_sha256") != source_sha:
         raise RuntimeError(f"presentation pcm is not bound to {source}")
     if dest.stat().st_size != int(record["samples"]) * 8:
         raise RuntimeError(f"presentation pcm length does not match its record for {source}")
-    if cached is None or len(cached) != int(record["samples"]):
-        cached = np.memmap(dest, dtype="<f4", mode="r").reshape(-1, 2)
-        _PCM[key] = cached
-    _PCM_RECORD[key] = record
-    return cached, record
+    return np.memmap(dest, dtype="<f4", mode="r").reshape(-1, 2), record
 
 
 def _read_presentation(source: Path, lo: int, hi: int) -> np.ndarray:
