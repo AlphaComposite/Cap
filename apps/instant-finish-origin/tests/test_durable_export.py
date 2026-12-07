@@ -16,8 +16,12 @@ import service_auth
 class DurableExportTests(unittest.TestCase):
     def test_authenticated_get_streams_finalized_current_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
-            app = server.OriginApp(Mock(), Mock(), Path(tmp), b"g" * 32, b"s" * 32, now=lambda: 1000)
+            app = object.__new__(server.OriginApp)
+            app.cache = Path(tmp)
+            app.service_secret = b"service-token-service-token-svc01"
+            app.now = lambda: 1000
             row = SimpleNamespace(video_id="video1234", revision_id="revision1234", source_id="source1234", generation=7)
+            app.store = Mock()
             app.store.revision.return_value = row
             app._download_current = Mock(return_value=True)
             namespace = "/".join(["a" * 64] * 4)

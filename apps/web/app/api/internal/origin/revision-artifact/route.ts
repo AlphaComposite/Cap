@@ -8,13 +8,9 @@ import {
 import { Effect, Layer } from "effect";
 import {
 	readDurableHlsArtifact,
-	streamDurableDownload,
 	verifiedHlsReceipt,
 } from "@/lib/revision-download-artifact";
-import {
-	readCurrentDownload,
-	readRevisionDownloadReceipt,
-} from "@/lib/revision-media-grant";
+import { readCurrentDownload } from "@/lib/revision-media-grant";
 import {
 	ORIGIN_SERVICE_HEADER,
 	REVISION_MEDIA_GRANT_SKEW_SECONDS,
@@ -60,7 +56,7 @@ function read(request: Request) {
 		if (
 			!/^[A-Za-z0-9_-]{8,64}$/.test(videoId) ||
 			!/^[A-Za-z0-9_-]{8,128}$/.test(revisionId) ||
-			!/^(playlist\.m3u8|init\.mp4|seg\/[0-9]+\.m4s|captions\.vtt|chapters\.json|thumbnail\.jpg|download-receipt)$/.test(
+			!/^(playlist\.m3u8|init\.mp4|seg\/[0-9]+\.m4s|captions\.vtt|chapters\.json|thumbnail\.jpg)$/.test(
 				name,
 			) ||
 			[...url.searchParams.keys()].some(
@@ -68,34 +64,6 @@ function read(request: Request) {
 			)
 		)
 			return new Response(null, { status: 400, headers });
-		if (name === "download-receipt") {
-			const receipt = yield* Effect.promise(() =>
-				readRevisionDownloadReceipt(videoId, revisionId),
-			);
-			if (!receipt) return new Response(null, { status: 204, headers });
-			yield* Effect.promise(() =>
-				streamDurableDownload({
-					receipt,
-					request: new Request(request.url, {
-						method: "HEAD",
-						signal: AbortSignal.any([
-							request.signal,
-							AbortSignal.timeout(10_000),
-						]),
-					}),
-					filename: "",
-				}),
-			);
-			const { namespace, sha256, size } = receipt;
-			const body = JSON.stringify({ namespace, sha256, size });
-			return new Response(body, {
-				headers: {
-					...headers,
-					"Content-Type": "application/json",
-					"Content-Length": String(Buffer.byteLength(body)),
-				},
-			});
-		}
 		const current = yield* Effect.promise(() =>
 			readCurrentDownload(videoId, undefined, { requireValidReceipt: true }),
 		);

@@ -553,31 +553,6 @@ export async function readCurrentDownload(
 	};
 }
 
-export async function readRevisionDownloadReceipt(
-	videoId: string,
-	revisionId: string,
-) {
-	const result = await db().execute(sql`
-		SELECT r.revisionId, r.videoId, r.generation, r.sourceId, v.ownerId,
-			JSON_EXTRACT(r.metadataSnapshot, '$.downloadArtifact') AS receipt
-		FROM edit_revision r JOIN videos v ON BINARY v.id = BINARY r.videoId
-		WHERE BINARY r.videoId = BINARY ${videoId} AND BINARY r.revisionId = BINARY ${revisionId}
-		LIMIT 1
-	`);
-	const row = rowsOf(result)[0] as
-		| (DownloadIdentity & { receipt: unknown })
-		| undefined;
-	if (!row) return null;
-	const receipt =
-		typeof row.receipt === "string" ? JSON.parse(row.receipt) : row.receipt;
-	return verifiedDownloadReceipt(receipt, {
-		...row,
-		generation: Number(row.generation),
-	})
-		? receipt
-		: null;
-}
-
 export async function revisionArtifactUrl(
 	input: {
 		videoId: string;

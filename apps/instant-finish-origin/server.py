@@ -13,7 +13,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -48,8 +48,6 @@ SIDE_CONTENT_TYPES = {"thumbnail.jpg": "image/jpeg", "captions.vtt": "text/vtt",
 SIDE_MAX_BYTES = 4 * 1024 * 1024
 NO_STORE = "private, no-store"
 REFERRER = "no-referrer"
-DOWNLOAD_IDLE_S = 3600
-SWEEP_RECEIPT_LIMIT = 16
 _SAFE_LOG_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SAFE_LOG_KIND = re.compile(
     r"^(?:playlist\.m3u8|init\.mp4|seg/[0-9]+\.m4s|captions\.vtt|chapters\.json|thumbnail\.jpg|download\.mp4)$"
@@ -284,20 +282,15 @@ def _cache_file_open(info: os.stat_result) -> bool:
         return any(line.split()[3:5] == [device, str(info.st_ino)] for line in maps)
 
 
-def _cache_sha(path: Path) -> str:
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOATIME | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _download_ready(origin: lib_origin.Origin, *, verify_hash: bool = True, touch: bool = False) -> bool:
-    body = _open_download(origin, verify_hash=verify_hash, touch=touch)
+def _download_ready(origin: lib_origin.Origin, *, verify_hash: bool = True) -> bool:
+    body = _open_download(origin, verify_hash=verify_hash)
     if body is None:
         return False
     body.close()
     return True
 
 
-def _open_download(origin: lib_origin.Origin, *, verify_hash: bool = False, touch: bool = False) -> StreamedBody | None:
+def _open_download(origin: lib_origin.Origin, *, verify_hash: bool = False) -> StreamedBody | None:
     dest = origin.cache / "download.mp4"
     side = lib_origin.sidecar_path(dest)
     stream = None
@@ -330,10 +323,7 @@ def _open_download(origin: lib_origin.Origin, *, verify_hash: bool = False, touc
             if (record["sha256"] != hashlib.file_digest(stream, "sha256").hexdigest()
                     or identity != _download_identity(os.fstat(stream.fileno()), record["sha256"])):
                 return None
-        if touch:
-            os.utime(stream.fileno(), None)
-            identity = _download_identity(os.fstat(stream.fileno()), record["sha256"])
-        setattr(origin, "_verified_download_identity", identity)
+            setattr(origin, "_verified_download_identity", identity)
         body = StreamedBody(dest, stream, identity)
         stream = None
         return body
@@ -459,7 +449,6 @@ class OriginApp:
         self._lock = threading.Lock()
         self._downloads: dict[str, DownloadJob] = {}
         self._download_lock = threading.Lock()
-        self._receipt_candidates: Iterator[Path] | None = None
         self.download_gate: Callable[[], None] | None = None
         self.download_builds = 0
         self._sha_cache = ShaIdentityCache(limits.SHA_CACHE_MAX)
@@ -1018,7 +1007,7 @@ class OriginApp:
                 hold.finish()
         with self._download_lock:
             # ponytail: first verification still hashes under this lock; upgrade to verification outside the lock.
-            ready = origin is not None and _download_ready(origin, verify_hash=False, touch=True)
+            ready = origin is not None and _download_ready(origin, verify_hash=False)
             job = self._downloads.get(revision_id)
             if ready and (job is None or job.thread is None or not job.thread.is_alive()):
                 self._downloads.pop(revision_id, None)
@@ -1185,8 +1174,7 @@ class OriginApp:
         )
         if origin.rev != _namespace(self.cache, rev.revision_id):
             raise lib_origin.CacheIntegrityError("intent mismatch")
-        with self._download_lock:
-            return _open_download(origin)
+        return _open_download(origin)
 
     def drain_downloads(self, timeout: float = 30) -> None:
         with self._download_lock:
@@ -1380,8 +1368,6 @@ with http.open(request, timeout=15) as response:
             response = json.loads(encoded)
             if response["status"] == 204:
                 return None
-            if kind == "download-receipt":
-                return body, "application/json", json.loads(body)["namespace"]
             headers = {key.lower(): value for key, value in response["headers"].items()}
             namespace = headers.get("x-cap-namespace", "")
             expected = {
@@ -1462,8 +1448,6 @@ with http.open(request, timeout=15) as response:
                     evicted.append(size)
             except Exception as exc:
                 _log_failed("cache-sweep-pcm", exc)
-        if os.environ.get("ORIGIN_OBJECT_URL_ENDPOINT"):
-            evicted.extend(self._evict_durable_downloads(now - DOWNLOAD_IDLE_S))
         total = "unavailable"
         try:
             usage = subprocess.run(
@@ -1475,67 +1459,6 @@ with http.open(request, timeout=15) as response:
             _log_failed("cache-sweep-total", exc)
         print(f"cache-sweep files_evicted={len(evicted)} bytes_freed={sum(evicted)} cache_total_bytes={total}", flush=True)
 
-    def _evict_durable_downloads(self, cutoff: float) -> Iterator[int]:
-        aliases = set()
-        for path in (self.cache / "ns").glob("*/*/*/*/download.mp4"):
-            try:
-                if path.lstat().st_mtime < cutoff:
-                    aliases.add(path.parent.parent.name)
-            except OSError:
-                continue
-        if not aliases:
-            return
-        if self._receipt_candidates is None:
-            self._receipt_candidates = (self.cache / "revisions").glob("*/namespace.txt")
-        lookups = 0
-        while lookups < SWEEP_RECEIPT_LIMIT:
-            path = next(self._receipt_candidates, None)
-            if path is None:
-                self._receipt_candidates = None
-                return
-            try:
-                revision_hash = path.read_text()
-                if revision_hash not in aliases or not _SAFE_LOG_ID.fullmatch(path.parent.name):
-                    continue
-                lookups += 1
-                rev = self.store.revision(path.parent.name)
-                durable = self._durable_artifact({"revision": rev}, "download-receipt") if rev else None
-                if durable is None:
-                    continue
-                encoded, _, namespace = durable
-                if (re.fullmatch(r"[a-f0-9]{64}(?:/[a-f0-9]{64}){3}", namespace) is None
-                        or namespace.split("/")[2] != revision_hash):
-                    continue
-                yield from self._evict_download(self.cache / "ns" / namespace / "download.mp4", json.loads(encoded), cutoff)
-            except Exception as exc:
-                _log_failed("cache-sweep-download", exc, rev=path.parent.name)
-
-    def _evict_download(self, path: Path, receipt: dict, cutoff: float) -> Iterator[int]:
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff or info.st_size != receipt["size"]
-                or self._download_lock.locked() or _cache_sha(path) != receipt["sha256"]):
-            return
-        if not self._download_lock.acquire(blocking=False):
-            return
-        try:
-            if any(job.thread is not None and job.thread.is_alive()
-                   and _namespace(self.cache, rev) in {"", path.parent.parent.name}
-                   for rev, job in self._downloads.items()):
-                return
-            side = lib_origin.sidecar_path(path)
-            marker = side.lstat()
-            if (not stat.S_ISREG(marker.st_mode) or json.loads(side.read_text()) != receipt
-                    or _cache_file_open(info) or _cache_file_open(marker)):
-                return
-            current = path.lstat()
-            if current.st_mtime < cutoff and _download_identity(current, "") == _download_identity(info, ""):
-                path.unlink()
-                yield info.st_size
-                side.unlink()
-                yield marker.st_size
-        finally:
-            self._download_lock.release()
-
     def _evict_idle_pcm(self, path: Path, cutoff: float) -> int | None:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or max(info.st_atime, info.st_mtime) >= cutoff:
@@ -1546,7 +1469,9 @@ with http.open(request, timeout=15) as response:
             return None
         try:
             current = path.lstat()
-            if (_download_identity(current, "") == _download_identity(info, "")
+            if (os.path.samestat(current, info)
+                    and current.st_mtime_ns == info.st_mtime_ns and current.st_ctime_ns == info.st_ctime_ns
+                    and current.st_size == info.st_size
                     and max(current.st_atime, current.st_mtime) < cutoff
                     and source.is_file() and lib_audio.presentation_meta_path(source).is_file()
                     and not _cache_file_open(current)):
@@ -2042,14 +1967,8 @@ class StreamedBody:
         stream = self.stream
         try:
             # ponytail: stat identity misses same-stat mutations and concurrent writes; immutable storage if that threat matters.
-            digest = self.identity[-1]
-            actual = _download_identity(os.fstat(stream.fileno()), digest)
-            if actual != self.identity:
-                stream.seek(0)
-                if (actual[:3] != self.identity[:3]
-                        or hashlib.file_digest(stream, "sha256").hexdigest() != digest
-                        or _download_identity(os.fstat(stream.fileno()), digest) != actual):
-                    raise lib_origin.CacheIntegrityError("download changed before read")
+            if _download_identity(os.fstat(stream.fileno()), self.identity[-1]) != self.identity:
+                raise lib_origin.CacheIntegrityError("download changed before read")
             stream.seek(self.start)
             while remaining > 0:
                 chunk = stream.read(min(self.chunk_size, remaining))
