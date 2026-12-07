@@ -1477,8 +1477,8 @@ with http.open(request, timeout=15) as response:
                     and current.st_mtime_ns == info.st_mtime_ns and current.st_ctime_ns == info.st_ctime_ns
                     and current.st_size == info.st_size
                     and max(current.st_atime, current.st_mtime) < cutoff
-                    and source.is_file() and lib_audio.presentation_meta_path(source).is_file()
-                    and not _cache_file_open(current)):
+                    and source.is_file() and not _cache_file_open(current)
+                    and lib_audio.can_restore_presentation(source)):
                 path.unlink()
                 return current.st_size
         finally:

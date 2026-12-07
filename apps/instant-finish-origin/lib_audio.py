@@ -351,14 +351,14 @@ def probe_audio_rate(source: Path) -> int:
     return int(text[0].strip())
 
 
-def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | None:
+def _read_presentation_record(dest: Path, meta: Path) -> dict | None:
     if not dest.is_file() or not meta.is_file():
         return None
     try:
         record = json.loads(meta.read_text())
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if record.get("source_sha256") != source_sha:
+    if not isinstance(record, dict):
         return None
     pcm_sha = record.get("pcm_sha256")
     if not isinstance(pcm_sha, str) or len(pcm_sha) != 64:
@@ -375,9 +375,43 @@ def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | No
         return None
     if record.get("resampled_from") != (None if input_rate == SR else input_rate):
         return None
-    if _sha256_fresh(dest) != pcm_sha:
+    return record
+
+
+def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | None:
+    record = _read_presentation_record(dest, meta)
+    if record is None or record.get("source_sha256") != source_sha or _sha256_fresh(dest) != record["pcm_sha256"]:
         return None
     return record
+
+
+def _presentation_binding(source: Path, source_sha: str, rate: int, pcm_sha: str, samples: int) -> dict:
+    return {
+        "pcm": presentation_pcm_path(source).name,
+        "pcm_sha256": pcm_sha,
+        "input_rate": rate,
+        "resampled_from": None if rate == SR else rate,
+        "samples": samples,
+        "source": source.name,
+        "source_sha256": source_sha,
+        "audio_stream": _PRESENTATION_AUDIO_STREAM,
+    }
+
+
+def _matches_presentation_binding(record, binding: dict) -> bool:
+    return isinstance(record, dict) and all(key in record and record[key] == value for key, value in binding.items())
+
+
+def can_restore_presentation(source: Path) -> bool:
+    dest = presentation_pcm_path(source)
+    record = _read_presentation_record(dest, presentation_meta_path(source))
+    if record is None:
+        return False
+    source_sha = _sha256_fresh(source)
+    if record.get("source_sha256") != source_sha:
+        return False
+    expected = _presentation_binding(source, source_sha, probe_audio_rate(source), record["pcm_sha256"], record["samples"])
+    return _matches_presentation_binding(record, expected) and _sha256_fresh(dest) == record["pcm_sha256"]
 
 
 _PRESENTATION_LOCKS = WeakValueDictionary()
@@ -423,7 +457,7 @@ def _prepare_presentation(source: Path, source_sha: str | None = None) -> dict:
         return reused
     retained = json.loads(meta.read_text()) if restoring else None
     rate = probe_audio_rate(source)
-    policy = audio_rate_policy(rate)
+    audio_rate_policy(rate)
     started = time.perf_counter()
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if dest.exists():
@@ -445,18 +479,9 @@ def _prepare_presentation(source: Path, source_sha: str | None = None) -> dict:
         nbytes = tmp.stat().st_size
         if not nbytes or nbytes % 8:
             raise RuntimeError(f"invalid presentation pcm length {nbytes}")
-        record = {
-            "pcm": dest.name,
-            "pcm_sha256": _sha256_fresh(tmp),
-            "input_rate": rate,
-            "resampled_from": None if policy == "native" else rate,
-            "samples": nbytes // 8,
-            "source": source.name,
-            "source_sha256": source_sha,
-            "audio_stream": _PRESENTATION_AUDIO_STREAM,
-        }
+        record = _presentation_binding(source, source_sha, rate, _sha256_fresh(tmp), nbytes // 8)
         if restoring:
-            if not isinstance(retained, dict) or any(retained.get(key) != value for key, value in record.items()):
+            if not _matches_presentation_binding(retained, record):
                 logging.getLogger(__name__).error("presentation PCM regeneration mismatch")
                 raise RuntimeError(f"presentation pcm regeneration mismatch for {source}")
             record = retained

@@ -1,6 +1,7 @@
 """Origin unit tests. Encode cases need ffmpeg and PyAV."""
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import mmap
@@ -22,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 import grant as grant_mod
 import lib_audio
 import lib_origin
+import server
 from publication import MemoryPublication, PublicationRow, RevisionRow, SourceRow, VideoRow
 from server import OriginApp, drain_thumbnails, serve, _write_namespace
 from service_auth import sign_request
@@ -357,6 +359,28 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         return json.loads(payload)
 
+    def _publish_segment(self, key: str, source_sha: str):
+        self.store.put_source(SourceRow(VIDEO, key, source_sha, "LIVE"))
+        self.store.put_video(VideoRow(VIDEO, True, False, "cap"))
+        self.store.put_revision(RevisionRow(REV, VIDEO, "intent", SOURCE, 1, "CURRENT"))
+        self.store.put_publication(PublicationRow(VIDEO, REV, 1, 2, 3, current_generation=1))
+        ranges = [{"start": 0.0, "end": 0.8}]
+        origin = self.app._origin_for(VIDEO, SOURCE, ranges)
+        _write_namespace(self.cache, REV, origin.rev)
+        self.app._persist_ranges(REV, ranges)
+        token = grant_mod.mint(GRANT, claims())
+        return origin, f"/media/{VIDEO}/r/{REV}/seg/0.m4s?t={token}"
+
+    def _discard_segment(self, origin: lib_origin.Origin) -> None:
+        segment = origin.segment_path(0)
+        segment.unlink()
+        lib_origin.sidecar_path(segment).unlink()
+
+    def _sweep_stale_pcm(self, original: Path) -> None:
+        stale = time.time() - 8 * 86400
+        os.utime(lib_audio.presentation_pcm_path(original), (stale, stale))
+        getattr(self.app, "sweep_disk_cache", lambda: None)()
+
     def test_mezzanine_stss_sha_and_16k(self) -> None:
         key = self._write_source(15360, 16000)
         prepared = self._prepare(key)
@@ -383,16 +407,7 @@ class MediaTests(unittest.TestCase):
         prepared = self._prepare(key)
         original = self.cache / "sources" / SOURCE / "original.mp4"
         pcm = lib_audio.presentation_pcm_path(original)
-        self.store.put_source(SourceRow(VIDEO, key, prepared["sha256"], "LIVE"))
-        self.store.put_video(VideoRow(VIDEO, True, False, "cap"))
-        self.store.put_revision(RevisionRow(REV, VIDEO, "intent", SOURCE, 1, "CURRENT"))
-        self.store.put_publication(PublicationRow(VIDEO, REV, 1, 2, 3, current_generation=1))
-        ranges = [{"start": 0.0, "end": 0.8}]
-        origin = self.app._origin_for(VIDEO, SOURCE, ranges)
-        _write_namespace(self.cache, REV, origin.rev)
-        self.app._persist_ranges(REV, ranges)
-        token = grant_mod.mint(GRANT, claims())
-        url = f"/media/{VIDEO}/r/{REV}/seg/0.m4s?t={token}"
+        origin, url = self._publish_segment(key, prepared["sha256"])
         status, _, first = self._req(url)
         self.assertEqual(status, 200)
         drain_thumbnails()
@@ -404,13 +419,157 @@ class MediaTests(unittest.TestCase):
         os.utime(pcm, (stale, stale))
         getattr(self.app, "sweep_disk_cache", lambda: None)()
         self.assertFalse(pcm.exists())
-        segment = origin.segment_path(0)
-        segment.unlink()
-        lib_origin.sidecar_path(segment).unlink()
+        self._discard_segment(origin)
         status, _, rebuilt = self._req(url)
         self.assertEqual(status, 200, rebuilt)
         self.assertEqual(rebuilt, first)
         self.assertTrue(pcm.is_file())
+
+    def test_idle_legacy_pcm_binding_remains_playable(self) -> None:
+        key = self._write_source(15360, 48000)
+        origin, url = self._publish_segment(key, self._prepare(key)["sha256"])
+        original = self.cache / "sources" / SOURCE / "original.mp4"
+        meta = lib_audio.presentation_meta_path(original)
+        record = json.loads(meta.read_text())
+        legacy = dict(record)
+        legacy.pop("input_rate")
+        meta.write_text(json.dumps(legacy))
+        status, _, first = self._req(url)
+        self.assertEqual(status, 200, first)
+        drain_thumbnails()
+
+        self._sweep_stale_pcm(original)
+        self._discard_segment(origin)
+        status, _, rebuilt = self._req(url)
+        self.assertEqual(status, 200, rebuilt)
+        self.assertEqual(rebuilt, first)
+        pcm = lib_audio.presentation_pcm_path(original)
+        self.assertTrue(pcm.is_file())
+
+        for field, value in (
+            ("pcm", "different.ppcm"), ("source", "different.mp4"), ("samples", 1),
+            ("source_sha256", "0" * 64), ("pcm_sha256", "0" * 64), ("audio_stream", "0:a:1"),
+        ):
+            with self.subTest(field=field):
+                meta.write_text(json.dumps({**record, field: value}))
+                self._sweep_stale_pcm(original)
+                self.assertTrue(pcm.is_file())
+
+        for invalid in ({**record, "input_rate": 44100, "resampled_from": 44100},
+                        {field: value for field, value in record.items() if field != "resampled_from"}, []):
+            with self.subTest(record=invalid):
+                meta.write_text(json.dumps(invalid))
+                self._sweep_stale_pcm(original)
+                self.assertTrue(pcm.is_file())
+
+        meta.write_text(json.dumps(record))
+        original.write_bytes(original.read_bytes() + b"\0")
+        self._sweep_stale_pcm(original)
+        self.assertTrue(pcm.is_file())
+
+    def test_admitted_playback_keeps_its_pcm_binding_during_source_replacement(self) -> None:
+        key = self._write_source_at(f"private/source/{VIDEO}/original", 15360, 48000)
+        prepared = self._prepare(key)
+        origin, url = self._publish_segment(key, prepared["sha256"])
+        status, _, first = self._req(url)
+        self.assertEqual(status, 200, first)
+        drain_thumbnails()
+        self._discard_segment(origin)
+        self._sweep_stale_pcm(origin.audio_source)
+
+        replacement = self.root / "replacement.mp4"
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(self.objects / key),
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=1.2",
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", str(replacement),
+        ], check=True)
+        entered, release = threading.Event(), threading.Event()
+        build_pcm = lib_audio.build_encoder_pcm
+
+        def gated_pcm(*args, **kwargs):
+            entered.set()
+            if not release.wait(12):
+                raise TimeoutError("replacement gate timed out")
+            return build_pcm(*args, **kwargs)
+
+        with concurrent.futures.ThreadPoolExecutor(1) as pool, \
+             patch.object(lib_audio, "build_encoder_pcm", side_effect=gated_pcm):
+            pending = pool.submit(self._req, url)
+            try:
+                self.assertTrue(entered.wait(4))
+                (self.objects / key).write_bytes(replacement.read_bytes())
+                second = self._prepare(key)
+                self.assertNotEqual(second["sha256"], prepared["sha256"])
+            finally:
+                release.set()
+            status, _, rebuilt = pending.result(6)
+        segment = origin.segment_path(0)
+        if status == 200:
+            self.assertTrue(segment.is_file())
+            self.assertTrue(segment.read_bytes() == first, "replacement segment published under old binding")
+            self.assertEqual(rebuilt, first)
+        else:
+            self.assertEqual(status, 410, rebuilt)
+            self.assertFalse(segment.exists())
+            self.assertFalse(lib_origin.sidecar_path(segment).exists())
+
+    def test_unrelated_playback_is_not_blocked_by_source_prepare(self) -> None:
+        key = self._write_source(15360, 48000)
+        origin, url = self._publish_segment(key, self._prepare(key)["sha256"])
+        self.httpd.admit = threading.BoundedSemaphore(2)
+        video = "otherpcmvid01"
+        other_key = f"private/source/{video}/original"
+        self.store.put_source(SourceRow(video, other_key, "0" * 64, "LIVE"))
+        (self.objects / other_key).parent.mkdir(parents=True)
+        (self.objects / other_key).write_bytes((self.objects / key).read_bytes())
+        original = origin.audio_source
+        selector = getattr(lib_audio, "source_cache_lock", None)
+        target = "otherpcm00000"
+        if selector is not None:
+            lock = selector(original)
+            self.assertIs(lock, selector(original.with_name("silent.m4a")))
+            candidates = (f"otherpcm{i:05}" for i in range(10000))
+            target = next((name for name in candidates
+                           if lock is selector(original.parent.parent / name / original.name)), target)
+            del lock
+        path = f"/internal/sources/{video}/prepare"
+        body = json.dumps({"sourceId": target, "sourceKey": other_key}).encode()
+        entered, release, requesting_pcm = threading.Event(), threading.Event(), threading.Event()
+        build_mezz = server.build_mezzanine
+        load_pcm = lib_audio.load_presentation
+
+        def gated_mezz(path, *args, **kwargs):
+            if path.parent.name == target:
+                entered.set()
+                if not release.wait(12):
+                    raise TimeoutError("A1 prepare gate timed out")
+            return build_mezz(path, *args, **kwargs)
+
+        def observed_load(path, *args, **kwargs):
+            if path == original:
+                requesting_pcm.set()
+            return load_pcm(path, *args, **kwargs)
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool, \
+             patch.object(server, "build_mezzanine", side_effect=gated_mezz), \
+             patch.object(lib_audio, "load_presentation", side_effect=observed_load):
+            preparing = pool.submit(self._req, path, "POST", self._service("POST", path, body), body)
+            try:
+                self.assertTrue(entered.wait(4))
+                playing = pool.submit(self._req, url)
+                self.assertTrue(requesting_pcm.wait(4))
+                try:
+                    status, _, payload = playing.result(2)
+                    self.assertEqual(status, 200, payload)
+                    delayed = False
+                except concurrent.futures.TimeoutError:
+                    delayed = True
+                health = self._req("/health")[0]
+            finally:
+                release.set()
+            self.assertEqual(preparing.result(6)[0], 200)
+            self.assertEqual(playing.result(6)[0], 200)
+        self.assertEqual((delayed, health), (False, 200))
 
     def test_prepare_rebinds_evicted_pcm_after_same_key_replacement(self) -> None:
         key = self._write_source_at(f"private/source/{VIDEO}/original", 15360, 48000)
@@ -547,12 +706,9 @@ class MediaTests(unittest.TestCase):
         self.assertFalse(pcm.exists())
 
     def test_idle_pcm_skips_open_mapped_and_prepare_locked_files(self) -> None:
+        self._prepare(self._write_source(15360, 48000))
         original = self.cache / "sources" / SOURCE / "original.mp4"
-        original.parent.mkdir(parents=True)
-        original.write_bytes(b"synthetic source")
         pcm = lib_audio.presentation_pcm_path(original)
-        pcm.write_bytes(b"synthetic PCM")
-        lib_audio.presentation_meta_path(original).write_text("{}")
         stale = time.time() - 8 * 86400
         sweep = getattr(self.app, "sweep_disk_cache", lambda: None)
         drain_thumbnails()
@@ -575,16 +731,17 @@ class MediaTests(unittest.TestCase):
         self.assertFalse(pcm.exists())
 
     def test_pcm_sweep_isolates_candidate_errors_and_logs_reclaim(self) -> None:
+        self._prepare(self._write_source(15360, 48000))
+        original = self.cache / "sources" / SOURCE / "original.mp4"
+        second = original.parent.with_name("second")
+        second.mkdir()
+        pcm = lib_audio.presentation_pcm_path(original)
+        for path in (original, pcm, lib_audio.presentation_meta_path(original)):
+            (second / path.name).write_bytes(path.read_bytes())
+        pcm_size = pcm.stat().st_size
         stale = time.time() - 8 * 86400
-        payload = b"synthetic PCM"
-        for source_id in ("first", "second"):
-            original = self.cache / "sources" / source_id / "original.mp4"
-            original.parent.mkdir(parents=True)
-            original.write_bytes(b"synthetic source")
-            lib_audio.presentation_meta_path(original).write_text("{}")
-            pcm = lib_audio.presentation_pcm_path(original)
-            pcm.write_bytes(payload)
-            os.utime(pcm, (stale, stale))
+        for candidate in (pcm, second / pcm.name):
+            os.utime(candidate, (stale, stale))
         evict = getattr(self.app, "_evict_idle_pcm", lambda *_: None)
         failed = []
 
@@ -599,7 +756,7 @@ class MediaTests(unittest.TestCase):
             getattr(self.app, "sweep_disk_cache", lambda: None)()
         self.assertEqual(list((self.cache / "sources").glob("*/*.ppcm")), failed)
         logged = "".join(call.args[0] for call in output.write.call_args_list)
-        self.assertRegex(logged, rf"files_evicted=1 bytes_freed={len(payload)} cache_total_bytes=\d+")
+        self.assertRegex(logged, rf"files_evicted=1 bytes_freed={pcm_size} cache_total_bytes=\d+")
 
     def test_16000_timescale_mezz(self) -> None:
         key = self._write_source(16000, 48000, 0.8)
