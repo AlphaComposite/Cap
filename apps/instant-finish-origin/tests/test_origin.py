@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import mmap
 import os
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import grant as grant_mod
 import lib_audio
 import lib_origin
 from publication import MemoryPublication, PublicationRow, RevisionRow, SourceRow, VideoRow
-from server import OriginApp, serve
+from server import OriginApp, drain_thumbnails, serve, _write_namespace
 from service_auth import sign_request
 import service_auth
 from storage import LocalObjectStore, StorageError, assert_original_key
@@ -375,6 +376,96 @@ class MediaTests(unittest.TestCase):
         audio = json.loads((original.with_suffix(".mp4.ppcm.json")).read_text())
         self.assertEqual(audio["resampled_from"], 16000)
         self.assertGreater(audio["samples"], 16000)
+
+    def test_idle_pcm_is_evicted_and_a_later_playback_miss_regenerates_it(self) -> None:
+        key = self._write_source(15360, 48000)
+        prepared = self._prepare(key)
+        original = self.cache / "sources" / SOURCE / "original.mp4"
+        pcm = lib_audio.presentation_pcm_path(original)
+        self.store.put_source(SourceRow(VIDEO, key, prepared["sha256"], "LIVE"))
+        self.store.put_video(VideoRow(VIDEO, True, False, "cap"))
+        self.store.put_revision(RevisionRow(REV, VIDEO, "intent", SOURCE, 1, "CURRENT"))
+        self.store.put_publication(PublicationRow(VIDEO, REV, 1, 2, 3, current_generation=1))
+        ranges = [{"start": 0.0, "end": 0.8}]
+        origin = self.app._origin_for(VIDEO, SOURCE, ranges)
+        _write_namespace(self.cache, REV, origin.rev)
+        self.app._persist_ranges(REV, ranges)
+        token = grant_mod.mint(GRANT, claims())
+        url = f"/media/{VIDEO}/r/{REV}/seg/0.m4s?t={token}"
+        status, _, first = self._req(url)
+        self.assertEqual(status, 200)
+        drain_thumbnails()
+        stale = time.time() - 8 * 86400
+        os.utime(pcm, (stale, stale))
+        getattr(self.app, "sweep_disk_cache", lambda: None)()
+        self.assertFalse(pcm.exists())
+        segment = origin.segment_path(0)
+        segment.unlink()
+        lib_origin.sidecar_path(segment).unlink()
+        status, _, rebuilt = self._req(url)
+        self.assertEqual(status, 200, rebuilt)
+        self.assertEqual(rebuilt, first)
+        self.assertTrue(pcm.is_file())
+
+    def test_only_durable_idle_original_is_evicted_and_prepare_get_rehydrates_it(self) -> None:
+        key = self._write_source_at(f"private/source/{VIDEO}/original", 15360, 48000)
+        prepared = self._prepare(key)
+        original = self.cache / "sources" / SOURCE / "original.mp4"
+        mezz = original.with_name("mezz.mp4")
+        pcm = lib_audio.presentation_pcm_path(original)
+        stale = time.time() - 8 * 86400
+        for path in (original, mezz, pcm):
+            os.utime(path, (stale, stale))
+        drain_thumbnails()
+        sweep = getattr(self.app, "sweep_disk_cache", lambda: None)
+        sweep()
+        self.assertTrue(original.is_file())
+        self.store.put_source(SourceRow(VIDEO, key, prepared["sha256"], "PURGED"))
+        remote = self.objects / key
+        hidden = remote.with_name("hidden")
+        remote.rename(hidden)
+        sweep()
+        self.assertTrue(original.is_file())
+        hidden.rename(remote)
+        sweep()
+        self.assertFalse(original.exists())
+        self.assertTrue(mezz.is_file())
+        remote.rename(hidden)
+        remote.write_bytes(b"x" * hidden.stat().st_size)
+        with self.assertRaisesRegex(lib_origin.CacheIntegrityError, "restored source sha mismatch"):
+            self.app._source_files(VIDEO, SOURCE, prepared["sha256"])
+        self.assertFalse(original.exists())
+        hidden.replace(remote)
+        self.assertEqual(self.app._source_files(VIDEO, SOURCE, prepared["sha256"]), (mezz, original, prepared["sha256"]))
+        self.assertEqual(lib_origin.sha256_file(original), prepared["sha256"])
+        self.assertEqual(lib_origin.sha256_file(mezz), prepared["a1Digest"])
+
+    def test_idle_pcm_skips_open_mapped_and_prepare_locked_files(self) -> None:
+        original = self.cache / "sources" / SOURCE / "original.mp4"
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b"synthetic source")
+        pcm = lib_audio.presentation_pcm_path(original)
+        pcm.write_bytes(b"synthetic PCM")
+        stale = time.time() - 8 * 86400
+        sweep = getattr(self.app, "sweep_disk_cache", lambda: None)
+        drain_thumbnails()
+        with pcm.open("rb") as stream:
+            os.utime(pcm, (stale, stale))
+            sweep()
+            self.assertTrue(pcm.is_file())
+            mapped = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ, trackfd=False)
+        with mapped:
+            os.utime(pcm, (stale, stale))
+            sweep()
+            self.assertTrue(pcm.is_file())
+        with self.app._source_prepare_lock(SOURCE):
+            worker = threading.Thread(target=sweep)
+            worker.start()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertTrue(pcm.is_file())
+        sweep()
+        self.assertFalse(pcm.exists())
 
     def test_16000_timescale_mezz(self) -> None:
         key = self._write_source(16000, 48000, 0.8)

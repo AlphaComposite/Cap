@@ -143,6 +143,58 @@ class DownloadReuseTests(unittest.TestCase):
             self.assertEqual(self.dest.read_bytes(), b"complete-remux-output")
             self.assertEqual(len(self.calls), 2)
 
+    def test_sweep_requires_matching_receipt_and_idle_download_then_worker_rebuilds(self):
+        store = MemoryPublication()
+        row = RevisionRow("revisionreuse01", "videoreuse01", "intent", "sourcereuse01", 1, "CURRENT")
+        store.put_revision(row)
+        store.put_publication(PublicationRow(row.video_id, row.revision_id, 1, 2, 3, 1))
+        app = server.OriginApp(store, LocalObjectStore(self.root), self.root / "cache", b"g" * 32, b"s" * 32)
+        self.addCleanup(app.drain_downloads, 3)
+        rev = "c" * 64
+        self.origin.namespace = "/".join(("a" * 64, "b" * 64, rev, "d" * 64))
+        self.origin.rev = rev
+        self.origin.cache = app.cache / "ns" / self.origin.namespace
+        self.origin.cache.mkdir(parents=True)
+        self.dest = self.origin.cache / "download.mp4"
+        self.side = lib_origin.sidecar_path(self.dest)
+        server._write_namespace(app.cache, row.revision_id, rev)
+        app._persist_ranges(row.revision_id, [])
+        self.build()
+        receipt = json.loads(self.side.read_text())
+        proof = json.dumps(receipt).encode(), "application/json", self.origin.namespace
+        sweep = getattr(app, "sweep_disk_cache", lambda: None)
+        with patch.dict(os.environ, {"ORIGIN_OBJECT_URL_ENDPOINT": "https://web.test"}), \
+             patch.object(app, "_durable_artifact", return_value=None) as durable, \
+             patch.object(app, "_origin_for", return_value=self.origin), \
+             patch("server._lower_child_priority"), patch("server.limits.run_cmd", side_effect=self.remux):
+            sweep()
+            self.assertTrue(self.dest.is_file())
+            wrong = json.dumps({**receipt, "sha256": "e" * 64}).encode()
+            durable.return_value = (wrong, proof[1], proof[2])
+            sweep()
+            self.assertTrue(self.dest.is_file())
+            durable.return_value = proof
+            job = server.DownloadJob()
+            job.thread = threading.current_thread()
+            with patch.object(app, "_downloads", {row.revision_id: job}):
+                sweep()
+                self.assertTrue(self.dest.is_file())
+            status, body, _, _ = app._internal_download(row.revision_id)
+            self.assertEqual(status, 200)
+            try:
+                sweep()
+                self.assertTrue(self.dest.is_file())
+                self.assertEqual(b"".join(body), b"complete-remux-output")
+            finally:
+                body.close()
+            sweep()
+            self.assertFalse(self.dest.exists())
+            self.assertFalse(self.side.exists())
+            self.assertEqual(app._request_download(row.revision_id, automatic=True)[0], 202)
+            app.drain_downloads(3)
+            self.assertEqual(app._request_download(row.revision_id, automatic=True)[0], 200)
+            self.assertEqual(len(self.calls), 2)
+
     def test_streaming_paths_refuse_same_length_corruption(self):
         store = MemoryPublication()
         row = RevisionRow("revisionreuse01", "videoreuse01", "intent", "sourcereuse01", 1, "CURRENT")

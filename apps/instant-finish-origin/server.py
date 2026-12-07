@@ -269,6 +269,24 @@ def _download_identity(info: os.stat_result, digest: str) -> tuple:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, digest)
 
 
+def _cache_file_open(info: os.stat_result) -> bool:
+    for fd in Path("/proc/self/fd").iterdir():
+        try:
+            opened = fd.stat()
+        except FileNotFoundError:
+            continue
+        if (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino):
+            return True
+    device = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}"
+    with Path("/proc/self/maps").open() as maps:
+        return any(line.split()[3:5] == [device, str(info.st_ino)] for line in maps)
+
+
+def _cache_sha(path: Path) -> str:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOATIME | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _download_ready(origin: lib_origin.Origin, *, verify_hash: bool = True) -> bool:
     body = _open_download(origin, verify_hash=verify_hash)
     if body is None:
@@ -434,9 +452,10 @@ class OriginApp:
         self.max_inflight = limits.MAX_INFLIGHT if max_inflight is None else max_inflight
         self._origins: dict[str, tuple[lib_origin.Origin, float]] = {}
         self._lock = threading.Lock()
-        self._prepare_locks: dict[str, threading.Lock] = {}
         self._downloads: dict[str, DownloadJob] = {}
         self._download_lock = threading.Lock()
+        self._source_activity = threading.Lock()
+        self._source_users = 0
         self.download_gate: Callable[[], None] | None = None
         self.download_builds = 0
         self._sha_cache = ShaIdentityCache(limits.SHA_CACHE_MAX)
@@ -447,6 +466,15 @@ class OriginApp:
         self.timings: list[tuple[float, dict]] = []
 
     def handle(self, method: str, raw_path: str, headers) -> tuple[int, bytes | StreamedBody, str, dict[str, str]]:
+        with self._source_activity:
+            self._source_users += 1
+        try:
+            return self._handle(method, raw_path, headers)
+        finally:
+            with self._source_activity:
+                self._source_users -= 1
+
+    def _handle(self, method: str, raw_path: str, headers) -> tuple[int, bytes | StreamedBody, str, dict[str, str]]:
         if method not in {"GET", "HEAD", "POST"}:
             return self._text(405, b"method")
         parsed = urlparse(raw_path)
@@ -617,13 +645,8 @@ class OriginApp:
             },
         )
 
-    def _source_prepare_lock(self, cache_id: str) -> threading.Lock:
-        with self._lock:
-            found = self._prepare_locks.get(cache_id)
-            if found is None:
-                found = threading.Lock()
-                self._prepare_locks[cache_id] = found
-            return found
+    def _source_prepare_lock(self, cache_id: str):
+        return lib_audio.source_cache_lock(self.cache / "sources" / cache_id / "original.mp4")
 
     def _prepare_peaks(self, video_id: str, headers) -> tuple[int, bytes, str, dict[str, str]]:
         try:
@@ -1167,7 +1190,8 @@ class OriginApp:
         )
         if origin.rev != _namespace(self.cache, rev.revision_id):
             raise lib_origin.CacheIntegrityError("intent mismatch")
-        return _open_download(origin)
+        with self._download_lock:
+            return _open_download(origin)
 
     def drain_downloads(self, timeout: float = 30) -> None:
         with self._download_lock:
@@ -1361,6 +1385,8 @@ with http.open(request, timeout=15) as response:
             response = json.loads(encoded)
             if response["status"] == 204:
                 return None
+            if kind == "download-receipt":
+                return body, "application/json", json.loads(body)["namespace"]
             headers = {key.lower(): value for key, value in response["headers"].items()}
             namespace = headers.get("x-cap-namespace", "")
             expected = {
@@ -1431,6 +1457,102 @@ with http.open(request, timeout=15) as response:
             oldest = min(self._origins, key=lambda item: self._origins[item][1])
             self._origins.pop(oldest, None)
 
+    def sweep_disk_cache(self) -> None:
+        cutoff = time.time() - 7 * 86400
+        for pcm in (self.cache / "sources").glob("*/*.ppcm"):
+            self._evict_idle_source(pcm, cutoff)
+        for mapped in (self.cache / "by-video").glob("*.json"):
+            try:
+                record = json.loads(mapped.read_text())
+                original = self.cache / "sources" / _safe(record["cacheId"]) / "original.mp4"
+                self._evict_idle_source(original, cutoff, mapped.stem, record["sourceKey"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        if os.environ.get("ORIGIN_OBJECT_URL_ENDPOINT"):
+            self._evict_durable_downloads()
+
+    def _download_building(self, revision_hash: str | None = None) -> bool:
+        return any(
+            job.thread is not None and job.thread.is_alive()
+            and (revision_hash is None or _namespace(self.cache, rev) in {"", revision_hash})
+            for rev, job in self._downloads.items()
+        )
+
+    def _evict_durable_downloads(self) -> None:
+        aliases = {path.parent.parent.name for path in (self.cache / "ns").glob("*/*/*/*/download.mp4")}
+        for path in (self.cache / "revisions").glob("*/namespace.txt"):
+            try:
+                revision_hash = path.read_text()
+                if revision_hash not in aliases or not _SAFE_LOG_ID.fullmatch(path.parent.name):
+                    continue
+                rev = self.store.revision(path.parent.name)
+                durable = self._durable_artifact({"revision": rev}, "download-receipt") if rev else None
+                if durable is None:
+                    continue
+                encoded, _, namespace = durable
+                if (re.fullmatch(r"[a-f0-9]{64}(?:/[a-f0-9]{64}){3}", namespace) is None
+                        or namespace.split("/")[2] != revision_hash):
+                    continue
+                self._evict_download(self.cache / "ns" / namespace / "download.mp4", json.loads(encoded))
+            except (OSError, KeyError, TypeError, ValueError, StorageError):
+                continue
+
+    def _evict_download(self, path: Path, receipt: dict) -> None:
+        info = path.lstat()
+        if not (stat.S_ISREG(info.st_mode) and info.st_size == receipt["size"] and _cache_sha(path) == receipt["sha256"]):
+            return
+        with self._download_lock:
+            if self._download_building(path.parent.parent.name) or not path.is_file():
+                return
+            side = lib_origin.sidecar_path(path)
+            marker = side.lstat()
+            if (stat.S_ISREG(marker.st_mode) and json.loads(side.read_text()) == receipt
+                    and _download_identity(path.lstat(), "") == _download_identity(info, "")
+                    and not _cache_file_open(info) and not _cache_file_open(marker)):
+                path.unlink()
+                side.unlink()
+
+    def _durable_source_key(self, video_id: str, source_sha: str) -> str | None:
+        row = self.store.source(video_id)
+        if (row and row.relocation_state == "PURGED" and row.sha256 == source_sha
+                and row.live_key.startswith(f"private/source/{video_id}/")):
+            return row.live_key
+        return None
+
+    def _evict_idle_source(self, path: Path, cutoff: float, video_id: str = "", prepared_key: str = "") -> None:
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or max(info.st_atime, info.st_mtime) >= cutoff:
+                return
+            source = path if video_id else path.with_suffix("")
+            if not source.is_file():
+                return
+            if video_id:
+                mezz = path.with_name("mezz.mp4")
+                bound = load_source_bind(mezz).get("source_sha256") if mezz.is_file() else None
+                key = self._durable_source_key(video_id, bound) if _sha64(bound) else None
+                if key != prepared_key or not key or not self._local_bind_matches(path, key, _cache_sha):
+                    return
+            with self._source_activity, self._download_lock:
+                if video_id and (
+                    self._source_users or self._download_building() or any(job.is_alive() for job in _THUMBNAIL_JOBS)
+                ):
+                    return
+                lock = lib_audio.source_cache_lock(source)
+                if not lock.acquire(blocking=False):
+                    return
+                try:
+                    current = path.lstat()
+                    if (_download_identity(current, "") == _download_identity(info, "")
+                            and max(current.st_atime, current.st_mtime) < cutoff
+                            and not (video_id and lib_audio.presentation_pcm_path(path).exists())
+                            and not _cache_file_open(current)):
+                        path.unlink()
+                finally:
+                    lock.release()
+        except (OSError, KeyError, TypeError, ValueError, MezzanineError, StorageError):
+            return
+
     def _identity(self, key: str) -> ObjectIdentity | None:
         now = time.monotonic()
         with self._lock:
@@ -1457,10 +1579,19 @@ with http.open(request, timeout=15) as response:
         root = self.cache / "sources" / self._cache_id(video_id, source_id)
         original = root / "original.mp4"
         mezz = root / "mezz.mp4"
-        if not mezz.is_file() or not original.is_file():
+        if not mezz.is_file():
             raise lib_origin.MezzanineRequired("mezzanine missing")
         bind = load_source_bind(mezz)
         bound = bind.get("source_sha256")
+        if not original.is_file():
+            with self._source_prepare_lock(root.name):
+                if not original.is_file():
+                    key = self._durable_source_key(video_id, bound) if _sha64(bound) else None
+                    if not key or (expected_sha is not None and expected_sha != bound):
+                        raise lib_origin.MezzanineRequired("original missing")
+                    identity = self.objects.head(key)
+                    self._materialize_original(root.name, key, identity=identity, expected_sha=bound)
+                    self._remember_sha(key, bound, identity=identity)
         key = source_key or self._remembered_key(video_id)
         ident = self._identity(key) if key and os.environ.get("ORIGIN_SHA_REHASH") != "1" else None
         cached = self._sha_cache.get(ident) if ident is not None else None
@@ -1515,14 +1646,24 @@ with http.open(request, timeout=15) as response:
             "Referrer-Policy": REFERRER,
         }
 
-    def _materialize_original(self, source_id: str, key: str, *, identity: ObjectIdentity | None = None) -> Path:
+    def _materialize_original(self, source_id: str, key: str, *, identity: ObjectIdentity | None = None,
+                              expected_sha: str | None = None) -> Path:
         root = self.cache / "sources" / _safe(source_id)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         dest = root / "original.mp4"
         if self._local_bind_matches(dest, key):
             return dest
         had_local = dest.is_file()
-        self.objects.get_to(key, dest)
+        tmp = dest.with_name(".original-restore.mp4") if expected_sha else dest
+        try:
+            self.objects.get_to(key, tmp)
+            if expected_sha:
+                if lib_origin.sha256_file(tmp) != expected_sha:
+                    raise lib_origin.CacheIntegrityError("restored source sha mismatch")
+                os.replace(tmp, dest)
+        finally:
+            if expected_sha:
+                tmp.unlink(missing_ok=True)
         if had_local:
             self.download_builds += 1
         private(dest)
@@ -1580,7 +1721,7 @@ with http.open(request, timeout=15) as response:
                 return self._text(409, b"caption target changed")
         return self._json(200, {"sha256": digest, "name": "captions.vtt"})
 
-    def _local_bind_matches(self, dest: Path, key: str) -> bool:
+    def _local_bind_matches(self, dest: Path, key: str, digest: Callable[[Path], str] | None = None) -> bool:
         mezz = dest.with_name("mezz.mp4")
         if not dest.is_file() or not mezz.with_suffix(".source-bind.json").is_file():
             return False
@@ -1605,7 +1746,7 @@ with http.open(request, timeout=15) as response:
                 return False
         else:
             return False
-        return bind.get("source_sha256") == lib_origin.sha256_file(dest)
+        return bind.get("source_sha256") == (digest or lib_origin.sha256_file)(dest)
 
     def _persist_ranges(self, revision_id: str, ranges: list[dict]) -> None:
         path = self.cache / "revisions" / _safe(revision_id) / "ranges.json"
@@ -2443,7 +2584,12 @@ def main() -> None:
     port = int(os.environ.get("ORIGIN_PORT", "3020"))
     httpd = serve(app, bind, port)
     try:
-        threading.Event().wait()
+        while True:
+            try:
+                app.sweep_disk_cache()
+            except Exception as exc:
+                _log_failed("cache-sweep", exc)
+            time.sleep(900)
     finally:
         httpd.shutdown()
 

@@ -38,7 +38,7 @@ class SideAdmissionTest(unittest.TestCase):
         self.revision_root = self.app.cache / "revisions" / REV
         (self.revision_root / "ranges.json").write_text("[]")
         (self.revision_root / "namespace.txt").write_text("bound-namespace")
-        origin_patch = patch.object(self.app, "_origin_for", return_value=SimpleNamespace(rev="bound-namespace"))
+        origin_patch = patch.object(self.app, "_origin_for", return_value=SimpleNamespace(rev="bound-namespace", namespace="bound-namespace"))
         self.origin_for = origin_patch.start()
         self.addCleanup(origin_patch.stop)
         self.token = grant.mint(SECRET, {"v": 1, "iat": 1000, "exp": 1060, "grantId": "grant-thumbnail-0001",
