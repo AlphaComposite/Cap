@@ -1092,7 +1092,9 @@ class Origin:
             raise CacheIntegrityError("intent mismatch")
         self.namespace = f"{self.mezz_sha256}/{self.audio_sha256}/{self.rev}/{self.encoder_hash}"
         self.segments = plan_segments(ranges, self.ticks, self.durs, self.profile.timescale, self._keyframes, self.segment_plan_version)
-        self.timeline = lib_audio.plan_timeline(ranges, self.ticks, self.durs, self.profile.timescale)
+        self.timeline = lib_audio.plan_timeline(
+            ranges, self.ticks, self.durs, self.profile.timescale, audio_sha256=self.audio_sha256,
+        )
         self.audio_grid = lib_audio.assign_grid(self.segments, self.timeline)
         self.playlist = playlist_text(self.segments, self.profile.timescale).encode()
         self.cache_root = Path(cache)

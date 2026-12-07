@@ -680,6 +680,7 @@ class OriginApp:
                 if status == "absent":
                     return self._peaks_body(file_sha, "none", lib_audio.encode_no_audio_peaks(file_sha))
                 with _A1_SLOT:
+                    lib_audio.bind_verified_source(original, file_sha)
                     lib_audio.prepare_presentation(original)
             peaks = lib_audio.reduce_presentation_peaks(
                 original, file_sha, source_duration=source_duration
@@ -1221,6 +1222,8 @@ class OriginApp:
             return self._text(500, b"unavailable")
         except IndexError:
             return self._text(404, b"not found")
+        except lib_audio.PresentationSourceChanged:
+            return self._text(410, b"gone")
         except TimeoutError:
             status, body, content_type, extra = self._text(503, b"encode busy")
             extra["Retry-After"] = limits.RETRY_AFTER_S

@@ -4,7 +4,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 import numpy as np
 
@@ -41,12 +40,11 @@ class ShortAudio(unittest.TestCase):
 
     def test_large_overrun_still_fails(self) -> None:
         pcm = np.zeros((48000, 2), np.float32)
-        with mock.patch.object(lib_audio, "load_presentation", return_value=(pcm, {})):
-            tail = lib_audio._read_presentation(Path("x"), 47000, 49000)
-            self.assertEqual(tail.shape, (2000, 2))
-            self.assertFalse(tail[1000:].any())
-            with self.assertRaises(RuntimeError):
-                lib_audio._read_presentation(Path("x"), 0, 48000 + lib_audio.TAIL_SILENCE_MAX + 1)
+        tail = lib_audio._read_presentation(pcm, 47000, 49000)
+        self.assertEqual(tail.shape, (2000, 2))
+        self.assertFalse(tail[1000:].any())
+        with self.assertRaises(RuntimeError):
+            lib_audio._read_presentation(pcm, 0, 48000 + lib_audio.TAIL_SILENCE_MAX + 1)
 
 
 if __name__ == "__main__":

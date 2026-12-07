@@ -79,6 +79,10 @@ class AudioRejected(RuntimeError):
     """Source audio is missing or its sample rate is not one we present at 48 kHz."""
 
 
+class PresentationSourceChanged(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class AudioIndex:
     pts: np.ndarray
@@ -117,6 +121,7 @@ class Timeline:
     samples: int
     max_adjust: int
     video_tb: int = TB
+    audio_sha256: str | None = None
 
     def slot_at(self, output_index: int) -> RangeSlot | None:
         for slot in self.slots:
@@ -405,16 +410,17 @@ def prepare_presentation(source: Path) -> dict:
         return _prepare_presentation(source)
 
 
-def _prepare_presentation(source: Path) -> dict:
+def _prepare_presentation(source: Path, source_sha: str | None = None) -> dict:
     dest = presentation_pcm_path(source)
     meta = presentation_meta_path(source)
-    source_sha = _sha256(source)
+    restoring = not dest.is_file() and meta.is_file()
+    if source_sha is None:
+        source_sha = _sha256_fresh(source) if restoring else _sha256(source)
     reused = _reusable_presentation(dest, meta, source_sha)
     if reused is not None:
         reused = dict(reused)
         reused["reused"] = True
         return reused
-    restoring = not dest.is_file() and meta.is_file()
     retained = json.loads(meta.read_text()) if restoring else None
     rate = probe_audio_rate(source)
     policy = audio_rate_policy(rate)
@@ -464,24 +470,29 @@ def _prepare_presentation(source: Path) -> dict:
         tmp.unlink(missing_ok=True)
 
 
-def load_presentation(source: Path) -> tuple[np.ndarray, dict]:
+def load_presentation(source: Path, expected_sha: str | None = None) -> tuple[np.ndarray, dict]:
     with source_cache_lock(source):
         meta = presentation_meta_path(source)
         dest = presentation_pcm_path(source)
         if not meta.is_file():
             raise RuntimeError(f"presentation pcm record missing for {source}")
-        record = json.loads(meta.read_text()) if dest.is_file() else _prepare_presentation(source)
-        if record.get("source_sha256") != _sha256(source):
+        cold = not dest.is_file()
+        source_sha = _sha256_fresh(source) if cold else _sha256(source)
+        if expected_sha is not None and source_sha != expected_sha:
+            raise PresentationSourceChanged(f"presentation source changed for {source}")
+        record = json.loads(meta.read_text())
+        if record.get("source_sha256") != source_sha:
             raise RuntimeError(f"presentation pcm is not bound to {source}")
+        if cold:
+            record = _prepare_presentation(source, source_sha)
         if dest.stat().st_size != int(record["samples"]) * 8:
             raise RuntimeError(f"presentation pcm length does not match its record for {source}")
         return np.memmap(dest, dtype="<f4", mode="r").reshape(-1, 2), record
 
 
-def _read_presentation(source: Path, lo: int, hi: int) -> np.ndarray:
+def _read_presentation(pcm: np.ndarray, lo: int, hi: int) -> np.ndarray:
     if hi <= lo:
         return np.zeros((0, 2), np.float32)
-    pcm, _record = load_presentation(source)
     short = hi - len(pcm)
     # Video can outlast audio by a few frames (cap-ol0.9): the gap plays as silence. More than that is a broken index.
     if lo < 0 or short > TAIL_SILENCE_MAX:
@@ -543,7 +554,8 @@ def frame_span_index(timeline: Timeline, sample: int) -> int | None:
     return None
 
 
-def plan_timeline(ranges: list[dict], ticks: list[int], durs: list[int], video_tb: int = TB) -> Timeline:
+def plan_timeline(ranges: list[dict], ticks: list[int], durs: list[int], video_tb: int = TB, *,
+                  audio_sha256: str | None = None) -> Timeline:
     slots = []
     cursor = 0
     out_lo = 0
@@ -580,7 +592,7 @@ def plan_timeline(ranges: list[dict], ticks: list[int], durs: list[int], video_t
         out_lo += pad
     if out_lo % FRAME:
         raise RuntimeError(f"output timeline {out_lo} is not a multiple of {FRAME}")
-    return Timeline(tuple(slots), out_lo, max_adjust, video_tb)
+    return Timeline(tuple(slots), out_lo, max_adjust, video_tb, audio_sha256)
 
 
 def grid_bounds(out_pts: int, next_pts: int | None, timeline_samples: int, video_tb: int = TB) -> tuple[int, int]:
@@ -700,6 +712,7 @@ def assemble_cut(source: Path, timeline: Timeline, out_lo: int, out_hi: int) -> 
     if out_hi < out_lo:
         raise RuntimeError(f"cut window {out_lo}:{out_hi} is inverted")
     pcm = np.zeros((out_hi - out_lo, 2), np.float32)
+    presentation_pcm = None
     rows = []
     last = len(timeline.slots) - 1
     for slot in timeline.slots:
@@ -722,7 +735,9 @@ def assemble_cut(source: Path, timeline: Timeline, out_lo: int, out_hi: int) -> 
                 f"range {slot.index} encoder input {src_lo}:{src_hi} left the frame span "
                 f"{slot.src_lo}:{slot.src_hi}"
             )
-        decoded = _read_presentation(source, src_lo, src_hi)
+        if presentation_pcm is None:
+            presentation_pcm, _record = load_presentation(source, timeline.audio_sha256)
+        decoded = _read_presentation(presentation_pcm, src_lo, src_hi)
         if adjust == 0:
             pcm[a - out_lo:b - out_lo] = decoded
         else:
