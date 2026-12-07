@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -424,6 +425,42 @@ class MediaTests(unittest.TestCase):
         self.assertTrue(mezz.is_file())
         self.assertEqual(lib_origin.sha256_file(original), prepared["sha256"])
         self.assertEqual(lib_origin.sha256_file(mezz), prepared["a1Digest"])
+
+    def test_pcm_regeneration_requires_exact_samples_and_policy(self) -> None:
+        original = self.cache / "sources" / SOURCE / "original.mp4"
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b"synthetic source")
+        pcm = lib_audio.presentation_pcm_path(original)
+        meta = lib_audio.presentation_meta_path(original)
+        exact = b"\0" * 16
+        decoded = exact
+        run = subprocess.run
+
+        def decode(cmd, **kwargs):
+            if cmd[0] != "ffmpeg":
+                return run(cmd, **kwargs)
+            Path(cmd[-1]).write_bytes(decoded)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(lib_audio, "probe_audio_rate", return_value=48000) as rate, \
+             patch.object(lib_audio.limits, "timeout_for_source", return_value=1), \
+             patch.object(lib_audio.subprocess, "run", side_effect=decode):
+            lib_audio.prepare_presentation(original)
+            retained = meta.read_bytes()
+            stale = time.time() - 8 * 86400
+            os.utime(pcm, (stale, stale))
+            getattr(self.app, "sweep_disk_cache", lambda: None)()
+            self.assertFalse(pcm.exists())
+            for decoded, rate.return_value in ((b"x" * len(exact), 48000), (exact[:8], 48000), (exact, 16000)):
+                with self.assertLogs("lib_audio", "ERROR"), self.assertRaisesRegex(RuntimeError, "regeneration mismatch"):
+                    lib_audio.load_presentation(original)
+                self.assertEqual(set(original.parent.iterdir()), {original, meta})
+                self.assertEqual(meta.read_bytes(), retained)
+            rate.return_value = 48000
+            mapped, record = lib_audio.load_presentation(original)
+            self.assertEqual(mapped.tobytes(), exact)
+            self.assertEqual(record, json.loads(retained))
+            self.assertEqual(meta.read_bytes(), retained)
 
     def test_pcm_sweep_and_health_finish_while_download_lock_is_held(self) -> None:
         self._prepare(self._write_source(15360, 48000))

@@ -6,12 +6,13 @@ kept video frames, placed on the cumulative kept-frame sample grid.
 Windowed ffmpeg -ss is not used: on the real source the exact slice is in
 the seek output, but the lead is not a function of packet PTS (loud gap at
 seek 7037476, true lead 548, PTS formula 528, span error 0.62). The eager
-full-file decode is that presentation timeline.
+full-file decode is that presentation timeline. A request only slices it.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import queue
@@ -23,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 import limits
+from storage import atomic_write
 
 SR = 48000
 _PRESENTATION_AUDIO_STREAM = "0:a:0"
@@ -391,63 +393,68 @@ def _prepare_presentation(source: Path) -> dict:
         reused = dict(reused)
         reused["reused"] = True
         return reused
+    restoring = not dest.is_file() and meta.is_file()
+    retained = json.loads(meta.read_text()) if restoring else None
     rate = probe_audio_rate(source)
     policy = audio_rate_policy(rate)
     started = time.perf_counter()
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if dest.exists():
         dest.unlink()
-    meta.unlink(missing_ok=True)
-    result = subprocess.run(
-        [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-            "-map", "0:a:0",
-            "-vn", "-ac", "2", "-ar", str(SR), "-f", "f32le", str(dest),
-        ],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
-    )
-    if result.returncode:
-        raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
-    private(dest)
-    nbytes = dest.stat().st_size
-    if nbytes % 8:
-        raise RuntimeError(f"presentation pcm length {nbytes} is not a stereo frame")
-    source_sha = _sha256(source)
-    _SHA.pop(str(dest), None)
-    record = {
-        "pcm": dest.name,
-        "pcm_sha256": _sha256(dest),
-        "prepare_ms": round((time.perf_counter() - started) * 1000, 3),
-        "input_rate": rate,
-        "resampled_from": None if policy == "native" else rate,
-        "samples": nbytes // 8,
-        "source": source.name,
-        "source_sha256": source_sha,
-        "audio_stream": _PRESENTATION_AUDIO_STREAM,
-    }
-    meta = presentation_meta_path(source)
-    meta.write_bytes((json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
-    private(meta)
-    return record
+    if not restoring:
+        meta.unlink(missing_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+                "-map", _PRESENTATION_AUDIO_STREAM,
+                "-vn", "-ac", "2", "-ar", str(SR), "-f", "f32le", str(tmp),
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
+        )
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
+        nbytes = tmp.stat().st_size
+        if not nbytes or nbytes % 8:
+            raise RuntimeError(f"invalid presentation pcm length {nbytes}")
+        record = {
+            "pcm": dest.name,
+            "pcm_sha256": _sha256_fresh(tmp),
+            "input_rate": rate,
+            "resampled_from": None if policy == "native" else rate,
+            "samples": nbytes // 8,
+            "source": source.name,
+            "source_sha256": source_sha,
+            "audio_stream": _PRESENTATION_AUDIO_STREAM,
+        }
+        if restoring:
+            if not isinstance(retained, dict) or any(retained.get(key) != value for key, value in record.items()):
+                logging.getLogger(__name__).error("presentation PCM regeneration mismatch")
+                raise RuntimeError(f"presentation pcm regeneration mismatch for {source}")
+            record = retained
+        else:
+            record["prepare_ms"] = round((time.perf_counter() - started) * 1000, 3)
+            atomic_write(meta, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
+        private(tmp)
+        os.replace(tmp, dest)
+        return record
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def load_presentation(source: Path) -> tuple[np.ndarray, dict]:
     with source_cache_lock(source):
-        return _load_presentation(source)
-
-
-def _load_presentation(source: Path) -> tuple[np.ndarray, dict]:
-    meta_path = presentation_meta_path(source)
-    dest = presentation_pcm_path(source)
-    if not dest.is_file() or not meta_path.is_file():
-        _prepare_presentation(source)
-    record = json.loads(meta_path.read_text())
-    source_sha = _sha256(source)
-    if record.get("source_sha256") != source_sha:
-        raise RuntimeError(f"presentation pcm is not bound to {source}")
-    if dest.stat().st_size != int(record["samples"]) * 8:
-        raise RuntimeError(f"presentation pcm length does not match its record for {source}")
-    return np.memmap(dest, dtype="<f4", mode="r").reshape(-1, 2), record
+        meta = presentation_meta_path(source)
+        dest = presentation_pcm_path(source)
+        if not meta.is_file():
+            raise RuntimeError(f"presentation pcm record missing for {source}")
+        record = json.loads(meta.read_text()) if dest.is_file() else _prepare_presentation(source)
+        if record.get("source_sha256") != _sha256(source):
+            raise RuntimeError(f"presentation pcm is not bound to {source}")
+        if dest.stat().st_size != int(record["samples"]) * 8:
+            raise RuntimeError(f"presentation pcm length does not match its record for {source}")
+        return np.memmap(dest, dtype="<f4", mode="r").reshape(-1, 2), record
 
 
 def _read_presentation(source: Path, lo: int, hi: int) -> np.ndarray:
