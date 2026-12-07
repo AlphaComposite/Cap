@@ -407,7 +407,7 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(rebuilt, first)
         self.assertTrue(pcm.is_file())
 
-    def test_only_durable_idle_original_is_evicted_and_prepare_get_rehydrates_it(self) -> None:
+    def test_durably_backed_idle_original_and_mezzanine_stay_resident(self) -> None:
         key = self._write_source_at(f"private/source/{VIDEO}/original", 15360, 48000)
         prepared = self._prepare(key)
         original = self.cache / "sources" / SOURCE / "original.mp4"
@@ -417,28 +417,33 @@ class MediaTests(unittest.TestCase):
         for path in (original, mezz, pcm):
             os.utime(path, (stale, stale))
         drain_thumbnails()
-        sweep = getattr(self.app, "sweep_disk_cache", lambda: None)
-        sweep()
-        self.assertTrue(original.is_file())
         self.store.put_source(SourceRow(VIDEO, key, prepared["sha256"], "PURGED"))
-        remote = self.objects / key
-        hidden = remote.with_name("hidden")
-        remote.rename(hidden)
-        sweep()
+        getattr(self.app, "sweep_disk_cache", lambda: None)()
+        self.assertFalse(pcm.exists())
         self.assertTrue(original.is_file())
-        hidden.rename(remote)
-        sweep()
-        self.assertFalse(original.exists())
         self.assertTrue(mezz.is_file())
-        remote.rename(hidden)
-        remote.write_bytes(b"x" * hidden.stat().st_size)
-        with self.assertRaisesRegex(lib_origin.CacheIntegrityError, "restored source sha mismatch"):
-            self.app._source_files(VIDEO, SOURCE, prepared["sha256"])
-        self.assertFalse(original.exists())
-        hidden.replace(remote)
-        self.assertEqual(self.app._source_files(VIDEO, SOURCE, prepared["sha256"]), (mezz, original, prepared["sha256"]))
         self.assertEqual(lib_origin.sha256_file(original), prepared["sha256"])
         self.assertEqual(lib_origin.sha256_file(mezz), prepared["a1Digest"])
+
+    def test_pcm_sweep_and_health_finish_while_download_lock_is_held(self) -> None:
+        self._prepare(self._write_source(15360, 48000))
+        pcm = lib_audio.presentation_pcm_path(self.cache / "sources" / SOURCE / "original.mp4")
+        stale = time.time() - 8 * 86400
+        os.utime(pcm, (stale, stale))
+        sweep = threading.Thread(target=getattr(self.app, "sweep_disk_cache", lambda: None))
+        status = []
+        health = threading.Thread(target=lambda: status.append(self._req("/health")[0]))
+        with self.app._download_lock:
+            sweep.start()
+            health.start()
+            sweep.join(2)
+            health.join(2)
+            finished = not sweep.is_alive() and not health.is_alive()
+        sweep.join(5)
+        health.join(5)
+        self.assertTrue(finished, "sweep and /health must finish with download admission busy")
+        self.assertEqual(status, [200])
+        self.assertFalse(pcm.exists())
 
     def test_idle_pcm_skips_open_mapped_and_prepare_locked_files(self) -> None:
         original = self.cache / "sources" / SOURCE / "original.mp4"
@@ -446,6 +451,7 @@ class MediaTests(unittest.TestCase):
         original.write_bytes(b"synthetic source")
         pcm = lib_audio.presentation_pcm_path(original)
         pcm.write_bytes(b"synthetic PCM")
+        lib_audio.presentation_meta_path(original).write_text("{}")
         stale = time.time() - 8 * 86400
         sweep = getattr(self.app, "sweep_disk_cache", lambda: None)
         drain_thumbnails()
