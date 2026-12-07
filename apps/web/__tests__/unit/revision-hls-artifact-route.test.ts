@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { Readable } from "node:stream";
-import { GetObjectCommand } from "@aws-sdk/client-s3";
+import { GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
 import { HttpApiBuilder, HttpServer } from "@effect/platform";
 import { Layer } from "effect";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,6 +45,7 @@ vi.mock("@cap/database", () => ({
 			return [
 				{
 					...identity,
+					receipt: { ...member, ...state.invalid },
 					publicationEpoch: 2,
 					policyEpoch: state.epoch,
 					name: "edited",
@@ -75,6 +76,14 @@ vi.mock("@/lib/instant-finish-source-relocate", () => ({
 	runtimeS3Client: () => ({
 		send: async (command: unknown) => {
 			state.storage++;
+			if (command instanceof HeadObjectCommand) {
+				expect(command.input.VersionId).toBe("pinned-version");
+				expect(command.input.Key).toBe(member.key);
+				return {
+					VersionId: state.corrupt ? "wrong-version" : "pinned-version",
+					ContentLength: bytes.length,
+				};
+			}
 			if (!(command instanceof GetObjectCommand))
 				throw new Error("Unexpected command");
 			expect(command.input.VersionId).toBe("pinned-version");
@@ -181,6 +190,28 @@ describe("private exact revision artifact transport", () => {
 		expect([...response.headers.values()].join(" ")).not.toContain(prefix);
 		expect(state.storage).toBe(1);
 		expect(state.reads).toBe(2);
+	});
+	it("returns only a verified existing download's namespace, SHA and size", async () => {
+		const name = "download-receipt";
+		expect((await GET(request({ name, token: false }))).status).toBe(401);
+		expect(state.reads).toBe(0);
+		const response = await GET(request({ name }));
+		expect(response.status).toBe(200);
+		const body = await response.text();
+		expect(response.headers.get("content-length")).toBe(
+			String(Buffer.byteLength(body)),
+		);
+		expect(JSON.parse(body)).toEqual({
+			namespace: member.namespace,
+			sha256: member.sha256,
+			size: member.size,
+		});
+		expect(state.storage).toBe(1);
+		state.corrupt = true;
+		expect((await GET(request({ name }))).status).toBe(503);
+		state.invalid = { sourceId: "another-source" };
+		expect((await GET(request({ name }))).status).toBe(204);
+		expect(state.storage).toBe(2);
 	});
 	it.each(["origin-service", "web-object-url"] as const)(
 		"rejects replay from %s audience before DB or storage",
