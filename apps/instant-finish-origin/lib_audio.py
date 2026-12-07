@@ -22,6 +22,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 import numpy as np
 import limits
@@ -374,11 +375,18 @@ def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | No
     return record
 
 
-_PRESENTATION_LOCKS = tuple(threading.RLock() for _ in range(64))
+_PRESENTATION_LOCKS = WeakValueDictionary()
+_PRESENTATION_LOCKS_GUARD = threading.Lock()
 
 
 def source_cache_lock(source: Path):
-    return _PRESENTATION_LOCKS[hash(source.parent.resolve()) % len(_PRESENTATION_LOCKS)]
+    directory = source.parent.resolve()
+    with _PRESENTATION_LOCKS_GUARD:
+        lock = _PRESENTATION_LOCKS.get(directory)
+        if lock is None:
+            lock = threading.RLock()
+            _PRESENTATION_LOCKS[directory] = lock
+        return lock
 
 
 def bind_verified_source(source: Path, source_sha: str) -> None:
