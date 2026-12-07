@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import lib_origin
 import server
+import service_auth
 from publication import MemoryPublication, PublicationRow, RevisionRow
 from storage import LocalObjectStore
 
@@ -144,29 +145,20 @@ class DownloadReuseTests(unittest.TestCase):
             self.assertEqual(len(self.calls), 2)
 
     def test_sweep_requires_matching_receipt_and_idle_download_then_worker_rebuilds(self):
-        store = MemoryPublication()
-        row = RevisionRow("revisionreuse01", "videoreuse01", "intent", "sourcereuse01", 1, "CURRENT")
-        store.put_revision(row)
-        store.put_publication(PublicationRow(row.video_id, row.revision_id, 1, 2, 3, 1))
-        app = server.OriginApp(store, LocalObjectStore(self.root), self.root / "cache", b"g" * 32, b"s" * 32)
+        app, row, _ = self.serving_app()
         self.addCleanup(app.drain_downloads, 3)
-        rev = "c" * 64
-        self.origin.namespace = "/".join(("a" * 64, "b" * 64, rev, "d" * 64))
-        self.origin.rev = rev
-        self.origin.cache = app.cache / "ns" / self.origin.namespace
-        self.origin.cache.mkdir(parents=True)
-        self.dest = self.origin.cache / "download.mp4"
-        self.side = lib_origin.sidecar_path(self.dest)
-        server._write_namespace(app.cache, row.revision_id, rev)
-        app._persist_ranges(row.revision_id, [])
         self.build()
         receipt = json.loads(self.side.read_text())
         proof = json.dumps(receipt).encode(), "application/json", self.origin.namespace
         sweep = getattr(app, "sweep_disk_cache", lambda: None)
         with patch.dict(os.environ, {"ORIGIN_OBJECT_URL_ENDPOINT": "https://web.test"}), \
-             patch.object(app, "_durable_artifact", return_value=None) as durable, \
-             patch.object(app, "_origin_for", return_value=self.origin), \
+             patch.object(app, "_durable_artifact", return_value=proof) as durable, \
              patch("server._lower_child_priority"), patch("server.limits.run_cmd", side_effect=self.remux):
+            sweep()
+            self.assertTrue(self.dest.is_file(), "fresh export must survive a verified receipt")
+            stale = time.time() - 7200
+            os.utime(self.dest, (stale, stale))
+            durable.return_value = None
             sweep()
             self.assertTrue(self.dest.is_file())
             wrong = json.dumps({**receipt, "sha256": "e" * 64}).encode()
@@ -194,6 +186,107 @@ class DownloadReuseTests(unittest.TestCase):
             app.drain_downloads(3)
             self.assertEqual(app._request_download(row.revision_id, automatic=True)[0], 200)
             self.assertEqual(len(self.calls), 2)
+
+    def test_worker_post_protects_get_from_an_older_alias_receipt(self):
+        app, row, _ = self.serving_app()
+        old = RevisionRow("revisionolder01", row.video_id, "old", row.source_id, 0, "SUPERSEDED")
+        app.store.put_revision(old)
+        server._write_namespace(app.cache, old.revision_id, self.origin.rev)
+        self.build()
+        stale = time.time() - 7200
+        os.utime(self.dest, (stale, stale))
+        proof = self.side.read_bytes(), "application/json", self.origin.namespace
+        path = f"/internal/revisions/{row.revision_id}/download"
+        payload = b'{"automatic":true}'
+        post = {"_body": payload, server.SERVICE_HEADER: service_auth.sign_request(
+            app.service_secret, "POST", path, payload, now=int(app.now()),
+        )}
+        get = {server.SERVICE_HEADER: service_auth.sign_request(
+            app.service_secret, "GET", path, now=int(app.now()),
+        )}
+        status, admitted, _, _ = app.handle("GET", path, get)
+        self.assertEqual(status, 200)
+        assert isinstance(admitted, server.StreamedBody)
+        with patch.dict(os.environ, {"ORIGIN_OBJECT_URL_ENDPOINT": "https://web.test"}), \
+             patch.object(app, "_durable_artifact", side_effect=lambda snap, _: proof if snap["revision"] == old else None):
+            try:
+                self.assertEqual(app.handle("POST", path, post)[0], 200)
+                self.assertEqual(b"".join(admitted), b"complete-remux-output")
+                getattr(app, "sweep_disk_cache", lambda: None)()
+                get[server.SERVICE_HEADER] = service_auth.sign_request(
+                    app.service_secret, "GET", path, now=int(app.now()),
+                )
+                status, body, _, _ = app.handle("GET", path, get)
+                self.assertEqual(status, 200)
+                self.assertEqual(b"".join(body), b"complete-remux-output")
+                self.assertGreater(self.dest.stat().st_mtime, stale)
+            finally:
+                admitted.close()
+
+    def test_sweep_skips_download_when_admission_lock_is_busy(self):
+        app, _, _ = self.serving_app()
+        self.build()
+        stale = time.time() - 7200
+        os.utime(self.dest, (stale, stale))
+        proof = self.side.read_bytes(), "application/json", self.origin.namespace
+        sweep = getattr(app, "sweep_disk_cache", lambda: None)
+        with patch.dict(os.environ, {"ORIGIN_OBJECT_URL_ENDPOINT": "https://web.test"}), \
+             patch.object(app, "_durable_artifact", return_value=proof):
+            worker = threading.Thread(target=sweep)
+            with app._download_lock:
+                worker.start()
+                worker.join(2)
+                skipped = not worker.is_alive() and self.dest.is_file()
+            worker.join(5)
+            self.assertTrue(skipped, "sweep must finish with the busy export still present")
+            sweep()
+            self.assertFalse(self.dest.exists())
+
+    def test_sweep_rechecks_export_after_a_post_during_hash_verification(self):
+        app, row, _ = self.serving_app()
+        self.build()
+        stale = time.time() - 7200
+        os.utime(self.dest, (stale, stale))
+        proof = self.side.read_bytes(), "application/json", self.origin.namespace
+        admitted = []
+
+        def verify(path):
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            admitted.append(app._request_download(row.revision_id, automatic=True)[0])
+            return digest
+
+        with patch.dict(os.environ, {"ORIGIN_OBJECT_URL_ENDPOINT": "https://web.test"}), \
+             patch.object(app, "_durable_artifact", return_value=proof), \
+             patch("server._cache_sha", side_effect=verify, create=True):
+            getattr(app, "sweep_disk_cache", lambda: None)()
+        self.assertEqual(admitted, [200])
+        self.assertTrue(self.dest.is_file())
+        self.assertGreater(self.dest.stat().st_mtime, stale)
+
+    def test_sweep_bounds_lookups_and_moves_past_a_failed_candidate(self):
+        app, row, _ = self.serving_app()
+        old = RevisionRow("revisionolder01", row.video_id, "old", row.source_id, 0, "SUPERSEDED")
+        server._write_namespace(app.cache, old.revision_id, self.origin.rev)
+        self.build()
+        stale = time.time() - 7200
+        os.utime(self.dest, (stale, stale))
+        receipt = self.side.read_bytes()
+        proof = receipt, "application/json", self.origin.namespace
+        with patch.dict(os.environ, {"ORIGIN_OBJECT_URL_ENDPOINT": "https://web.test"}), \
+             patch("server.SWEEP_RECEIPT_LIMIT", 1, create=True), \
+             patch.object(app.store, "revision", side_effect=[RuntimeError("projection unavailable"), row]) as revision, \
+             patch.object(app, "_durable_artifact", return_value=proof), \
+             patch("sys.stdout") as output:
+            sweep = getattr(app, "sweep_disk_cache", lambda: None)
+            sweep()
+            self.assertEqual(revision.call_count, 1)
+            self.assertTrue(self.dest.is_file())
+            sweep()
+            self.assertEqual(revision.call_count, 2)
+            self.assertFalse(self.dest.exists())
+            logged = "".join(call.args[0] for call in output.write.call_args_list)
+            freed = len(b"complete-remux-output") + len(receipt)
+            self.assertRegex(logged, rf"files_evicted=2 bytes_freed={freed} cache_total_bytes=\d+")
 
     def test_streaming_paths_refuse_same_length_corruption(self):
         store = MemoryPublication()
