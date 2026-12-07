@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -247,6 +248,7 @@ def build_audio_index(source: Path) -> dict:
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     np.savez(dest, pts=pts, dur=dur, size=size, pos=pos)
     private(dest)
+    _SHA.pop(str(dest), None)
     elapsed = round((time.perf_counter() - started) * 1000, 3)
     record = {
         "index": dest.name,
@@ -377,6 +379,17 @@ _PRESENTATION_LOCKS = tuple(threading.RLock() for _ in range(64))
 
 def source_cache_lock(source: Path):
     return _PRESENTATION_LOCKS[hash(source.parent.resolve()) % len(_PRESENTATION_LOCKS)]
+
+
+def bind_verified_source(source: Path, source_sha: str) -> None:
+    _SHA[str(source)] = source_sha
+    meta = presentation_meta_path(source)
+    if presentation_pcm_path(source).is_file() or not meta.is_file():
+        return
+    record = json.loads(meta.read_text())
+    previous_sha = record.get("source_sha256") if isinstance(record, dict) else None
+    if isinstance(previous_sha, str) and previous_sha != source_sha and re.fullmatch(r"[a-f0-9]{64}", previous_sha):
+        meta.unlink()
 
 
 def prepare_presentation(source: Path) -> dict:

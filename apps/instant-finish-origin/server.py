@@ -802,6 +802,7 @@ class OriginApp:
                 _log_failed("source-prepare", reason="MezzanineUnbound", video=video_id)
                 return self._text(500, b"unavailable")
             self._remember_sha(key, bind["source_sha256"], identity=identity)
+            lib_audio.bind_verified_source(original, bind["source_sha256"])
             audio = lib_audio.audio_source_for(original, mezz)
             lib_audio.build_audio_index(audio)
             lib_audio.prepare_presentation(audio)

@@ -396,7 +396,11 @@ class MediaTests(unittest.TestCase):
         status, _, first = self._req(url)
         self.assertEqual(status, 200)
         drain_thumbnails()
+        recently_used = time.time() - 6 * 86400
         stale = time.time() - 8 * 86400
+        os.utime(pcm, (recently_used, stale))
+        getattr(self.app, "sweep_disk_cache", lambda: None)()
+        self.assertTrue(pcm.is_file())
         os.utime(pcm, (stale, stale))
         getattr(self.app, "sweep_disk_cache", lambda: None)()
         self.assertFalse(pcm.exists())
@@ -407,6 +411,66 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(status, 200, rebuilt)
         self.assertEqual(rebuilt, first)
         self.assertTrue(pcm.is_file())
+
+    def test_prepare_rebinds_evicted_pcm_after_same_key_replacement(self) -> None:
+        key = self._write_source_at(f"private/source/{VIDEO}/original", 15360, 48000)
+        first = self._prepare(key)
+        original = self.cache / "sources" / SOURCE / "original.mp4"
+        pcm = lib_audio.presentation_pcm_path(original)
+        meta = lib_audio.presentation_meta_path(original)
+        old_pcm_sha = json.loads(meta.read_text())["pcm_sha256"]
+        drain_thumbnails()
+        stale = time.time() - 8 * 86400
+        os.utime(pcm, (stale, stale))
+        getattr(self.app, "sweep_disk_cache", lambda: None)()
+        self.assertFalse(pcm.exists())
+        self.assertEqual(json.loads(meta.read_text())["source_sha256"], first["sha256"])
+
+        self._write_source_at(key, 15360, 48000, 1.6)
+        expected = lib_origin.sha256_file(self.objects / key)
+        self.assertNotEqual(expected, first["sha256"])
+        second = self._prepare(key)
+        self.assertEqual(second["sha256"], expected)
+        mapped, record = lib_audio.load_presentation(original)
+        self.assertEqual(record["source_sha256"], expected)
+        self.assertEqual(record["pcm_sha256"], lib_origin.sha256_file(pcm))
+        self.assertNotEqual(record["pcm_sha256"], old_pcm_sha)
+        self.assertEqual(len(mapped), record["samples"])
+        lib_audio.clear_sha_cache()
+        index, _ = lib_audio.load_audio_index(original)
+        self.assertEqual(index.source_sha256, expected)
+
+    def test_prepare_requires_exact_pcm_for_same_source_digest_after_eviction(self) -> None:
+        key = self._write_source(15360, 48000)
+        first = self._prepare(key)
+        original = self.cache / "sources" / SOURCE / "original.mp4"
+        pcm = lib_audio.presentation_pcm_path(original)
+        meta = lib_audio.presentation_meta_path(original)
+        exact = pcm.read_bytes()
+        retained = meta.read_bytes()
+        drain_thumbnails()
+        stale = time.time() - 8 * 86400
+        os.utime(pcm, (stale, stale))
+        getattr(self.app, "sweep_disk_cache", lambda: None)()
+        self.assertFalse(pcm.exists())
+        run = subprocess.run
+
+        def decode(cmd, **kwargs):
+            if cmd[0] == "ffmpeg" and cmd[-2] == "f32le":
+                Path(cmd[-1]).write_bytes(bytes([exact[0] ^ 1]) + exact[1:])
+                return subprocess.CompletedProcess(cmd, 0)
+            return run(cmd, **kwargs)
+
+        path = f"/internal/sources/{VIDEO}/prepare"
+        body = json.dumps({"sourceId": SOURCE, "sourceKey": key}).encode()
+        with patch.object(lib_audio.subprocess, "run", side_effect=decode), self.assertLogs("lib_audio", "ERROR"):
+            status, _, _ = self._req(path, "POST", self._service("POST", path, body), body)
+            self.assertEqual(status, 500)
+        self.assertFalse(pcm.exists())
+        self.assertEqual(meta.read_bytes(), retained)
+        self.assertEqual(self._prepare(key)["sha256"], first["sha256"])
+        self.assertEqual(pcm.read_bytes(), exact)
+        self.assertEqual(meta.read_bytes(), retained)
 
     def test_durably_backed_idle_original_and_mezzanine_stay_resident(self) -> None:
         key = self._write_source_at(f"private/source/{VIDEO}/original", 15360, 48000)
@@ -509,6 +573,33 @@ class MediaTests(unittest.TestCase):
             self.assertTrue(pcm.is_file())
         sweep()
         self.assertFalse(pcm.exists())
+
+    def test_pcm_sweep_isolates_candidate_errors_and_logs_reclaim(self) -> None:
+        stale = time.time() - 8 * 86400
+        payload = b"synthetic PCM"
+        for source_id in ("first", "second"):
+            original = self.cache / "sources" / source_id / "original.mp4"
+            original.parent.mkdir(parents=True)
+            original.write_bytes(b"synthetic source")
+            lib_audio.presentation_meta_path(original).write_text("{}")
+            pcm = lib_audio.presentation_pcm_path(original)
+            pcm.write_bytes(payload)
+            os.utime(pcm, (stale, stale))
+        evict = getattr(self.app, "_evict_idle_pcm", lambda *_: None)
+        failed = []
+
+        def evict_after_failure(path, cutoff):
+            if not failed:
+                failed.append(path)
+                raise OSError("candidate unavailable")
+            return evict(path, cutoff)
+
+        with patch.object(self.app, "_evict_idle_pcm", side_effect=evict_after_failure, create=True), \
+             patch("sys.stdout") as output:
+            getattr(self.app, "sweep_disk_cache", lambda: None)()
+        self.assertEqual(list((self.cache / "sources").glob("*/*.ppcm")), failed)
+        logged = "".join(call.args[0] for call in output.write.call_args_list)
+        self.assertRegex(logged, rf"files_evicted=1 bytes_freed={len(payload)} cache_total_bytes=\d+")
 
     def test_16000_timescale_mezz(self) -> None:
         key = self._write_source(16000, 48000, 0.8)
