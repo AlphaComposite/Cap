@@ -385,6 +385,130 @@ class MediaTests(unittest.TestCase):
         marker = pcm.with_suffix(".ppcm.used")
         os.utime(marker if marker.exists() else pcm, (used, used))
 
+    def _resident_pcm_segment_miss(self):
+        key = self._write_source(15360, 48000)
+        prepared = self._prepare(key)
+        origin, url = self._publish_segment(key, prepared["sha256"])
+        self.assertEqual(self._req(url)[0], 200)
+        drain_thumbnails()
+        self._discard_segment(origin)
+        return origin, url, key, prepared["sha256"]
+
+    def _segments_while_held(self, pool, url, count, requesting_pcm):
+        segments = [pool.submit(self._req, url) for _ in range(count)]
+        self.assertTrue(requesting_pcm.wait(4))
+        done, pending = concurrent.futures.wait(segments, timeout=3)
+        return segments, ([future.result()[0] for future in done], len(pending), self._req("/health")[0])
+
+    def test_sweep_probe_does_not_consume_playback_admission(self) -> None:
+        origin, url, _, _ = self._resident_pcm_segment_miss()
+        pcm = lib_audio.presentation_pcm_path(origin.audio_source)
+        stale = time.time() - 8 * 86400
+        self._set_pcm_last_use(pcm, stale)
+        self.assertEqual(self.app.max_inflight, 8)
+        probing, release, requesting_pcm = threading.Event(), threading.Event(), threading.Event()
+        probe = lib_audio.probe_audio_rate
+        load_pcm = lib_audio.load_presentation
+
+        def held_probe(path):
+            if threading.current_thread().name == "held-sweep":
+                probing.set()
+                if not release.wait(12):
+                    raise TimeoutError("sweep probe gate timed out")
+            return probe(path)
+
+        def observed_load(*args, **kwargs):
+            requesting_pcm.set()
+            return load_pcm(*args, **kwargs)
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool, \
+             patch.object(lib_audio, "probe_audio_rate", side_effect=held_probe), \
+             patch.object(lib_audio, "load_presentation", side_effect=observed_load):
+            sweep = threading.Thread(target=self.app.sweep_disk_cache, name="held-sweep")
+            sweep.start()
+            try:
+                self.assertTrue(probing.wait(4))
+                segments, during_probe = self._segments_while_held(pool, url, 8, requesting_pcm)
+            finally:
+                release.set()
+                sweep.join(5)
+            self.assertFalse(sweep.is_alive())
+            self.assertEqual([future.result(6)[0] for future in segments], [200] * 8)
+        self.assertEqual(during_probe, ([200] * 8, 0, 200))
+        self.assertTrue(pcm.is_file(), "playback renewed PCM during validation")
+
+    def test_peaks_reduction_does_not_consume_playback_admission(self) -> None:
+        _, url, key, sha = self._resident_pcm_segment_miss()
+        self.assertEqual(self.app.max_inflight, 8)
+        reduce = lib_audio.reduce_presentation_peaks
+        load_pcm = lib_audio.load_presentation
+        reducing, release, requesting_pcm = threading.Event(), threading.Event(), threading.Event()
+        path = f"/internal/sources/{VIDEO}/peaks"
+        body = json.dumps({"sourceId": SOURCE, "sourceKey": key, "sourceSha256": sha}).encode()
+
+        def held_reduction(*args, **kwargs):
+            reducing.set()
+            if not release.wait(12):
+                raise TimeoutError("peaks reduction gate timed out")
+            return reduce(*args, **kwargs)
+
+        def observed_load(*args, **kwargs):
+            requesting_pcm.set()
+            return load_pcm(*args, **kwargs)
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool, \
+             patch.object(lib_audio, "reduce_presentation_peaks", side_effect=held_reduction), \
+             patch.object(lib_audio, "load_presentation", side_effect=observed_load):
+            peaks = pool.submit(self._req, path, "POST", self._service("POST", path, body), body)
+            try:
+                self.assertTrue(reducing.wait(4))
+                segments, during_reduction = self._segments_while_held(pool, url, 7, requesting_pcm)
+            finally:
+                release.set()
+            self.assertEqual(peaks.result(6)[0], 200)
+            self.assertEqual([future.result(6)[0] for future in segments], [200] * 7)
+        self.assertEqual(during_reduction, ([200] * 7, 0, 200))
+
+    def test_recent_pcm_read_without_atime_update_renews_retention(self) -> None:
+        origin, url, _, _ = self._resident_pcm_segment_miss()
+        pcm = lib_audio.presentation_pcm_path(origin.audio_source)
+        before = pcm.stat()
+        time.sleep(0.15)
+        read_started = time.time()
+        status, _, payload = self._req(url)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(pcm.stat().st_atime_ns, before.st_atime_ns)
+        cutoff = (max(before.st_atime, before.st_mtime) + read_started) / 2
+        self.assertLess(cutoff, read_started)
+        self.assertIsNone(self.app._evict_idle_pcm(pcm, cutoff))
+        self.assertTrue(pcm.is_file())
+
+    def test_sweep_rechecks_every_validated_inode_before_unlink(self) -> None:
+        self._prepare(self._write_source(15360, 48000))
+        original = self.cache / "sources" / SOURCE / "original.mp4"
+        pcm = lib_audio.presentation_pcm_path(original)
+        meta = lib_audio.presentation_meta_path(original)
+        self._set_pcm_last_use(pcm, time.time() - 8 * 86400)
+        cutoff = time.time() - 7 * 86400
+        validate = lib_audio.can_restore_presentation
+
+        for path in (original, pcm, meta):
+            with self.subTest(path=path.name):
+                def replace_after_validation(*args):
+                    self.assertTrue(validate(*args))
+                    replacement = path.with_suffix(".replacement")
+                    replacement.write_bytes(path.read_bytes())
+                    info = path.stat()
+                    os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+                    replacement.replace(path)
+                    return True
+
+                with patch.object(lib_audio, "can_restore_presentation", side_effect=replace_after_validation):
+                    self.assertIsNone(self.app._evict_idle_pcm(pcm, cutoff))
+                self.assertTrue(pcm.is_file())
+        size = pcm.stat().st_size
+        self.assertEqual(self.app._evict_idle_pcm(pcm, cutoff), size)
+
     def test_mezzanine_stss_sha_and_16k(self) -> None:
         key = self._write_source(15360, 16000)
         prepared = self._prepare(key)
