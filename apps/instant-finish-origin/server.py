@@ -36,6 +36,13 @@ MEDIA_RE = re.compile(
 SOURCE_PREPARE_RE = re.compile(r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64})/prepare$")
 SOURCE_PEAKS_RE = re.compile(r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64})/peaks$")
 SOURCE_SELECT_RE = re.compile(r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64})/select-frames$")
+SOURCE_MEZZ_RE = re.compile(
+    r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64})/mezz/(?P<source>[a-f0-9]{32})/"
+    r"(?P<sha>[a-f0-9]{64})/(?P<a1>[a-f0-9]{64})/(?P<name>[a-z0-9.-]+)$"
+)
+SOURCE_MEZZ_FILES = (
+    "mezz.mp4", "mezz.source-bind.json", "mezz.prep.json", "mezz.keyframes.json", "mezz.frames.json",
+)
 REVISION_PREPARE_RE = re.compile(r"^/internal/revisions/(?P<rev>[A-Za-z0-9_-]{8,128})/prepare$")
 REVISION_DOWNLOAD_RE = re.compile(r"^/internal/revisions/(?P<rev>[A-Za-z0-9_-]{8,128})/download$")
 REVISION_CAPTION_RE = re.compile(r"^/internal/revisions/(?P<rev>[A-Za-z0-9_-]{8,128})/captions$")
@@ -489,6 +496,9 @@ class OriginApp:
         download = REVISION_DOWNLOAD_RE.match(path)
         if download and method in {"GET", "HEAD"}:
             return self._internal_download(download.group("rev"))
+        mezz = SOURCE_MEZZ_RE.fullmatch(path)
+        if mezz and method == "GET":
+            return self._internal_source_mezz(mezz)
         if method != "POST":
             return self._text(405, b"method")
         source = SOURCE_PREPARE_RE.match(path)
@@ -624,6 +634,58 @@ class OriginApp:
                 found = threading.Lock()
                 self._prepare_locks[cache_id] = found
             return found
+
+    def _internal_source_mezz(self, match: re.Match) -> tuple[int, bytes | StreamedBody, str, dict[str, str]]:
+        video_id, source_id, sha, a1, name = match.groups()
+        if name not in SOURCE_MEZZ_FILES:
+            return self._text(404, b"not found")
+        unavailable = self._text(409, b"prepared source unavailable")
+        streams: dict[str, BinaryIO] = {}
+        try:
+            cache_id = _safe(self._cache_id(video_id, source_id))
+            root = self.cache / "sources" / cache_id
+            lock = self._source_prepare_lock(cache_id)
+            if not lock.acquire(blocking=False):
+                return unavailable
+            try:
+                if self._cache_id(video_id, source_id) != cache_id:
+                    return unavailable
+                directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    identities = {}
+                    for filename in SOURCE_MEZZ_FILES:
+                        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                        try:
+                            stream = os.fdopen(fd, "rb")
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        streams[filename] = stream
+                        info = os.fstat(stream.fileno())
+                        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                            return unavailable
+                        identities[filename] = _download_identity(info, "")
+                finally:
+                    os.close(directory)
+            finally:
+                lock.release()
+            bind = json.loads(streams["mezz.source-bind.json"].read(4097))
+            if (identities["mezz.source-bind.json"][2] > 4096 or not isinstance(bind, dict)
+                    or bind.get("source_sha256") != sha or bind.get("mezz_sha256") != a1):
+                return unavailable
+            snapshot = hashlib.sha256(repr(identities).encode()).hexdigest()
+            body = StreamedBody(root / name, streams.pop(name), identities[name])
+            return 200, body, "video/mp4" if name == "mezz.mp4" else "application/json", {
+                "Cache-Control": NO_STORE,
+                "X-Cap-Mezz-Snapshot": snapshot,
+            }
+        except FileNotFoundError:
+            return unavailable if streams else self._text(404, b"not found")
+        except (OSError, ValueError, KeyError, TypeError, lib_origin.MezzanineRequired):
+            return unavailable
+        finally:
+            for stream in streams.values():
+                stream.close()
 
     def _prepare_peaks(self, video_id: str, headers) -> tuple[int, bytes, str, dict[str, str]]:
         try:
