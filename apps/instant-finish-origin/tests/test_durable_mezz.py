@@ -3,13 +3,16 @@ import http.client
 import json
 import sys
 import tempfile
+import threading
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import service_auth
+from index import write_keyframe_index
 from publication import MemoryPublication
 from server import OriginApp, StreamedBody, serve
 from storage import LocalObjectStore
@@ -21,13 +24,6 @@ SHA = "a" * 64
 SERVICE = b"s" * 32
 MEZZ = b"\x00\x00\x00\x18ftypmp42" * 30_000
 A1 = hashlib.sha256(MEZZ).hexdigest()
-FILES = {
-    "mezz.mp4": MEZZ,
-    "mezz.source-bind.json": json.dumps({"source_sha256": SHA, "mezz_sha256": A1}).encode(),
-    "mezz.prep.json": b'{"prepare_ms":12.3}\n',
-    "mezz.keyframes.json": b'[{"index":0,"pts":0}]\n',
-    "mezz.frames.json": b'{"pts_tick":[0],"dur_tick":[1],"timescale":30}\n',
-}
 
 
 class DurableMezzTest(unittest.TestCase):
@@ -40,8 +36,12 @@ class DurableMezzTest(unittest.TestCase):
         self.app._remember_source(VIDEO, MAPPED, "fixture.mp4")
         self.directory = self.app.cache / "sources" / MAPPED
         self.directory.mkdir(parents=True)
-        for name, data in FILES.items():
-            (self.directory / name).write_bytes(data)
+        mezz = self.directory / "mezz.mp4"
+        mezz.write_bytes(MEZZ)
+        mezz.with_suffix(".source-bind.json").write_text(json.dumps({"source_sha256": SHA, "mezz_sha256": A1}))
+        mezz.with_suffix(".frames.json").write_text('{"pts_tick":[0],"dur_tick":[1],"timescale":30}\n')
+        write_keyframe_index(mezz, [{"index": 0, "pts": 0}], A1, 12.3)
+        self.files = {path.name: path.read_bytes() for path in self.directory.iterdir()}
 
     def path(self, name="mezz.mp4", source=SOURCE, sha=SHA, a1=A1):
         return f"/internal/sources/{VIDEO}/mezz/{source}/{sha}/{a1}/{name}"
@@ -90,7 +90,9 @@ class DurableMezzTest(unittest.TestCase):
         name.touch()
         self.assertEqual(self.get(self.path())[0], 409)
         self.directory.rename(self.directory.with_name("absent"))
-        self.assertEqual(self.get(self.path())[0], 404)
+        status, _, _, headers = self.get(self.path())
+        self.assertEqual(status, 404)
+        self.assertEqual(headers.get("X-Cap-Mezz-Route"), "1")
 
     def test_wrong_source_or_a1_identity_is_refused(self):
         self.assertEqual(self.get(self.path(sha="b" * 64))[0], 409)
@@ -101,7 +103,7 @@ class DurableMezzTest(unittest.TestCase):
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         snapshots = set()
-        for name, expected in FILES.items():
+        for name, expected in self.files.items():
             with self.subTest(name=name):
                 path = self.path(name)
                 conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
@@ -117,6 +119,71 @@ class DurableMezzTest(unittest.TestCase):
                     conn.close()
         self.assertEqual(len(snapshots), 1)
         self.assertRegex(snapshots.pop(), r"^[a-f0-9]{64}$")
+
+    def test_saturated_export_keeps_health_and_playback_admission(self):
+        self.app.max_inflight = 8
+        httpd = serve(self.app, "127.0.0.1", 0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        entered = threading.Event()
+        release = threading.Event()
+        iterate = StreamedBody.__iter__
+
+        def held_stream(body):
+            entered.set()
+            release.wait(5)
+            yield from iterate(body)
+
+        def request(conn, path, headers=None):
+            conn.request("GET", path, headers=headers or {})
+            return conn.getresponse()
+
+        with ExitStack() as stack:
+            for _ in range(7):
+                stack.enter_context(httpd.admit)
+            export = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+            probe = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+            stack.callback(export.close)
+            stack.callback(probe.close)
+            stack.callback(release.set)
+            stack.enter_context(patch.object(StreamedBody, "__iter__", held_stream))
+            media = stack.enter_context(patch.object(self.app, "_media", return_value=(200, b"playback", "text/plain", {})))
+            path = self.path()
+            response = request(export, path, self.headers(path))
+            self.assertEqual(response.status, 200)
+            self.assertTrue(entered.wait(2))
+            health = request(probe, "/health")
+            self.assertEqual(health.status, 200)
+            self.assertEqual(json.loads(health.read()), {"ok": True})
+            for kind in ("playlist.m3u8", "init.mp4", "seg/0.m4s"):
+                playback = request(probe, f"/media/{VIDEO}/r/revision01/{kind}")
+                self.assertEqual((playback.status, playback.read()), (200, b"playback"))
+            self.assertEqual(media.call_count, 3)
+            busy = request(probe, path, self.headers(path))
+            self.assertEqual(busy.status, 503)
+            self.assertGreater(int(busy.getheader("Retry-After")), 0)
+            busy.read()
+            release.set()
+            self.assertEqual(response.read(), MEZZ)
+
+    def test_refuses_sidecars_rejected_by_production_loaders(self):
+        stale = {
+            "mezz.keyframes.json": b'[{"index":0,"pts":99}]',
+            "mezz.prep.json": self.files["mezz.prep.json"].replace(A1.encode(), SHA.encode()),
+            "mezz.frames.json": b'{"pts_tick":[0],"dur_tick":[]}',
+        }
+        for name, data in stale.items():
+            with self.subTest(name=name):
+                path = self.directory / name
+                path.write_bytes(data)
+                try:
+                    for export in self.files:
+                        status, body, _, _ = self.get(self.path(export))
+                        if isinstance(body, StreamedBody):
+                            body.close()
+                        self.assertEqual(status, 409)
+                finally:
+                    path.write_bytes(self.files[name])
 
     def test_uses_cache_source_id_without_a_video_mapping(self):
         (self.app.cache / "by-video" / f"{VIDEO}.json").unlink()

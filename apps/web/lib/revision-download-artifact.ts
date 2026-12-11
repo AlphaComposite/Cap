@@ -48,6 +48,7 @@ export const DOWNLOAD_TRANSFER_MAX_MS = 2 * 60 * 60 * 1000;
 const PART_BYTES = 8 * 1024 * 1024;
 // ponytail: Spool ceiling is available space minus 10 GiB for MySQL and the origin cache.
 const DOWNLOAD_SCRATCH_RESERVE_BYTES = 10 * 1024 ** 3;
+let reservedDownloadScratchBytes = 0;
 const SHA = /^[a-f0-9]{64}$/;
 const NAMESPACE = /^[a-f0-9]{64}(\/[a-f0-9]{64}){3}$/;
 
@@ -55,10 +56,21 @@ export class DownloadScratchSpaceLow extends Error {
 	override name = "DownloadScratchSpaceLow";
 }
 
-export async function requireDownloadScratchSpace(size = 0): Promise<void> {
+async function downloadScratchAvailableBytes(): Promise<number> {
 	const { bavail, bsize } = await statfs(tmpdir());
-	if (bavail * bsize < size + DOWNLOAD_SCRATCH_RESERVE_BYTES)
+	return bavail * bsize;
+}
+
+function checkDownloadScratchSpace(free: number, size = 0): void {
+	if (
+		free <
+		DOWNLOAD_SCRATCH_RESERVE_BYTES + size + reservedDownloadScratchBytes
+	)
 		throw new DownloadScratchSpaceLow("Insufficient space for MP4 spool");
+}
+
+export async function requireDownloadScratchSpace(): Promise<void> {
+	checkDownloadScratchSpace(await downloadScratchAvailableBytes());
 }
 
 export function downloadTransferMs(durationSeconds: unknown): number {
@@ -236,6 +248,7 @@ export async function persistVerifiedArtifact(input: {
 	contentType: string;
 	spoolMultipart: boolean;
 	expectedSha256?: string;
+	validateInline?: (bytes: Buffer) => void;
 	signal: AbortSignal;
 	client?: S3Client;
 	bucket?: string;
@@ -243,7 +256,12 @@ export async function persistVerifiedArtifact(input: {
 	Pick<DownloadReceipt, "bucket" | "key" | "versionId" | "sha256" | "size">
 > {
 	const { body, key, size } = input;
-	if (!Number.isSafeInteger(size) || size <= 0 || size > PART_BYTES * 10000)
+	if (
+		!Number.isSafeInteger(size) ||
+		size <= 0 ||
+		size > PART_BYTES * 10000 ||
+		(input.validateInline && size > PART_BYTES)
+	)
 		throw new Error("DownloadLengthMismatch");
 	const client = input.client ?? runtimeS3Client();
 	const bucket = input.bucket ?? serverEnv().CAP_AWS_BUCKET;
@@ -273,6 +291,7 @@ export async function persistVerifiedArtifact(input: {
 	};
 	let spoolDir: string | undefined;
 	let spool: FileHandle | undefined;
+	let reserved = 0;
 	let uploadId: string | undefined;
 	let versionId: string | undefined;
 	const parts: { ETag: string; PartNumber: number }[] = [];
@@ -282,6 +301,7 @@ export async function persistVerifiedArtifact(input: {
 			const buffered: Uint8Array[] = [];
 			for await (const value of chunks()) buffered.push(value);
 			const bytes = Buffer.concat(buffered, count);
+			input.validateInline?.(bytes);
 			const uploaded = await retryDownloadUpload(
 				() =>
 					client.send(
@@ -299,8 +319,11 @@ export async function persistVerifiedArtifact(input: {
 			versionId = uploaded.VersionId;
 		} else {
 			if (input.spoolMultipart) {
-				await requireDownloadScratchSpace(size);
+				const free = await downloadScratchAvailableBytes();
 				input.signal.throwIfAborted();
+				checkDownloadScratchSpace(free, size);
+				reservedDownloadScratchBytes += size;
+				reserved = size;
 				spoolDir = await mkdtemp(join(tmpdir(), "cap-download-"));
 				const path = join(spoolDir, "download");
 				spool = await open(path, "wx+", 0o600);
@@ -380,6 +403,7 @@ export async function persistVerifiedArtifact(input: {
 		await spool?.close().catch(() => {});
 		if (spoolDir)
 			await rm(spoolDir, { recursive: true, force: true }).catch(() => {});
+		reservedDownloadScratchBytes -= reserved;
 		if (uploadId) {
 			await client
 				.send(

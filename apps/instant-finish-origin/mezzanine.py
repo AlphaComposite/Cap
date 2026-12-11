@@ -173,9 +173,8 @@ def _bind(record: dict) -> bytes:
     }, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def load_source_bind(mezz: Path) -> dict:
-    import json
+def load_source_bind(mezz: Path, *, data: bytes | None = None) -> dict:
     path = mezz.with_suffix(".source-bind.json")
-    if not path.is_file():
+    if data is None and not path.is_file():
         raise MezzanineError("mezzanine is not bound to a source sha")
-    return json.loads(path.read_text())
+    return json_mod.loads(path.read_text() if data is None else data.decode())

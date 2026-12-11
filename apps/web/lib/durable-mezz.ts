@@ -45,6 +45,40 @@ type Retry = {
 	originUnavailable: boolean;
 };
 
+class OriginMezzBackoff extends Error {
+	constructor(readonly retryAfterMs?: number) {
+		super();
+	}
+}
+
+class OriginMezzSidecarMismatch extends Error {
+	override name = "OriginMezzSidecarMismatch";
+}
+
+function retryDelay(attempts: number) {
+	return Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (attempts - 1));
+}
+
+function validateMezzBinding(bytes: Buffer, source: Prepared, isPrep: boolean) {
+	const record = JSON.parse(bytes.toString("utf8")) as {
+		mezz_sha256?: unknown;
+		source_sha256?: unknown;
+		index_sha256?: unknown;
+	} | null;
+	if (record?.mezz_sha256 !== source.a1Digest)
+		throw new OriginMezzSidecarMismatch();
+	if (isPrep) {
+		if (
+			typeof record.index_sha256 !== "string" ||
+			!SHA.test(record.index_sha256)
+		)
+			throw new OriginMezzSidecarMismatch();
+		return record.index_sha256;
+	}
+	if (record.source_sha256 !== source.sha256)
+		throw new OriginMezzSidecarMismatch();
+}
+
 function keyFor(source: Prepared, name: string) {
 	return `private/source/${source.videoId}/a1/${source.a1Digest}/${name}`;
 }
@@ -175,6 +209,7 @@ async function persistMezz(source: Prepared, origin: OriginClient) {
 	]);
 	const files: Receipt["files"] = {} as Receipt["files"];
 	let snapshot: string | null = null;
+	let indexSha256: string | undefined;
 	for (const name of FILES) {
 		const response = await origin.streamSourceMezz({
 			videoId: source.videoId,
@@ -185,6 +220,22 @@ async function persistMezz(source: Prepared, origin: OriginClient) {
 		});
 		const body = response.body;
 		try {
+			if (
+				response.status === 405 ||
+				(response.status === 404 &&
+					response.headers.get("x-cap-mezz-route") !== "1")
+			)
+				throw new OriginMezzBackoff();
+			const retryAfter = response.headers.get("retry-after");
+			if (response.status === 503 && retryAfter !== null) {
+				const seconds = Number(retryAfter);
+				const delay = Number.isFinite(seconds)
+					? seconds * 1000
+					: Date.parse(retryAfter) - Date.now();
+				throw new OriginMezzBackoff(
+					Math.min(RETRY_MAX_MS, Math.max(1000, delay || 1000)),
+				);
+			}
 			if (response.status === 404 || response.status === 409)
 				throw new Error("OriginMezzUnavailable");
 			if (response.status !== 200 || !body)
@@ -199,7 +250,20 @@ async function persistMezz(source: Prepared, origin: OriginClient) {
 				key: keyFor(source, name),
 				contentType: name === "mezz.mp4" ? "video/mp4" : "application/json",
 				spoolMultipart: true,
-				expectedSha256: name === "mezz.mp4" ? source.a1Digest : undefined,
+				expectedSha256:
+					name === "mezz.mp4"
+						? source.a1Digest
+						: name === "mezz.keyframes.json"
+							? indexSha256
+							: undefined,
+				validateInline:
+					name === "mezz.prep.json"
+						? (bytes) => {
+								indexSha256 = validateMezzBinding(bytes, source, true);
+							}
+						: name === "mezz.source-bind.json"
+							? (bytes) => validateMezzBinding(bytes, source, false)
+							: undefined,
 				signal,
 			});
 		} finally {
@@ -219,8 +283,11 @@ export function createDurableMezzSweep(
 ) {
 	let cursor: Candidate["videoId"] | undefined;
 	let inFlight: Promise<void> | undefined;
+	let originNotBeforeMs = 0;
+	let routeFailures = 0;
 
 	async function drain() {
+		if (Date.now() < originNotBeforeMs) return;
 		await requireDownloadScratchSpace();
 		const candidates = await database
 			.select(projection)
@@ -235,6 +302,7 @@ export function createDurableMezzSweep(
 			.limit(SCAN_LIMIT);
 		let claimedCount = 0;
 		for (const candidate of candidates) {
+			const previousCursor = cursor;
 			cursor = candidate.videoId;
 			if (eligible(candidate, Date.now())) {
 				const claimed = await claim(database, candidate.videoId);
@@ -242,21 +310,33 @@ export function createDurableMezzSweep(
 					const { source, retry } = claimed;
 					try {
 						await finish(database, claimed, await persistMezz(source, origin));
+						routeFailures = 0;
 					} catch (error) {
+						if (error instanceof OriginMezzBackoff) {
+							if (error.retryAfterMs === undefined) {
+								if (routeFailures === 0)
+									console.error("cap-durable-mezz-route-unavailable");
+								routeFailures = Math.min(routeFailures + 1, 8);
+							}
+							originNotBeforeMs =
+								Date.now() + (error.retryAfterMs ?? retryDelay(routeFailures));
+							cursor = previousCursor;
+							await finish(database, claimed, retry);
+							return;
+						}
 						if (error instanceof DownloadScratchSpaceLow) {
 							await finish(database, claimed, retry);
 							return;
 						}
 						const reason = downloadFailureClass(error);
 						const missing = reason === "OriginMezzUnavailable";
+						if (missing) routeFailures = 0;
 						const attempts = Math.min(retry.attempts + 1, 8);
 						if (!missing || !retry.originUnavailable)
 							console.error("cap-durable-mezz-failed", source.videoId, reason);
 						await finish(database, claimed, {
 							attempts,
-							notBeforeMs:
-								Date.now() +
-								Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (attempts - 1)),
+							notBeforeMs: Date.now() + retryDelay(attempts),
 							originUnavailable: missing || retry.originUnavailable,
 						});
 					}

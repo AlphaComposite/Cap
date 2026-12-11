@@ -498,7 +498,10 @@ class OriginApp:
             return self._internal_download(download.group("rev"))
         mezz = SOURCE_MEZZ_RE.fullmatch(path)
         if mezz and method == "GET":
-            return self._internal_source_mezz(mezz)
+            status, response, content_type, extra = self._internal_source_mezz(mezz)
+            if status == 404:
+                extra["X-Cap-Mezz-Route"] = "1"
+            return status, response, content_type, extra
         if method != "POST":
             return self._text(405, b"method")
         source = SOURCE_PREPARE_RE.match(path)
@@ -669,10 +672,20 @@ class OriginApp:
                     os.close(directory)
             finally:
                 lock.release()
-            bind = json.loads(streams["mezz.source-bind.json"].read(4097))
-            if (identities["mezz.source-bind.json"][2] > 4096 or not isinstance(bind, dict)
-                    or bind.get("source_sha256") != sha or bind.get("mezz_sha256") != a1):
+            mezz = root / "mezz.mp4"
+            bind_bytes = streams["mezz.source-bind.json"].read(4097)
+            if len(bind_bytes) > 4096:
                 return unavailable
+            bind = load_source_bind(mezz, data=bind_bytes)
+            if not isinstance(bind, dict) or bind.get("source_sha256") != sha or bind.get("mezz_sha256") != a1:
+                return unavailable
+            lib_origin.load_keyframes(
+                mezz, a1,
+                index_bytes=streams["mezz.keyframes.json"].read(),
+                prep_bytes=streams["mezz.prep.json"].read(),
+            )
+            ticks, durs = lib_origin.load_frames(mezz, data=streams["mezz.frames.json"].read())
+            lib_origin.source_end_ticks(ticks, durs)
             snapshot = hashlib.sha256(repr(identities).encode()).hexdigest()
             body = StreamedBody(root / name, streams.pop(name), identities[name])
             return 200, body, "video/mp4" if name == "mezz.mp4" else "application/json", {
@@ -681,7 +694,7 @@ class OriginApp:
             }
         except FileNotFoundError:
             return unavailable if streams else self._text(404, b"not found")
-        except (OSError, ValueError, KeyError, TypeError, lib_origin.MezzanineRequired):
+        except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError):
             return unavailable
         finally:
             for stream in streams.values():
@@ -2307,8 +2320,9 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, request_handler, max_inflight: int) -> None:
         super().__init__(server_address, request_handler)
         self.admit = threading.BoundedSemaphore(max(1, max_inflight))
+        self.admit_mezz = threading.BoundedSemaphore(1)
         # ponytail: 16 extra connections for bounded cache reads; resize only from measured demand.
-        self.connections = threading.BoundedSemaphore(max(1, max_inflight) + 16)
+        self.connections = threading.BoundedSemaphore(max(1, max_inflight) + 16 + 1)
 
     def process_request(self, request, client_address) -> None:
         if not self.connections.acquire(blocking=False):
@@ -2399,19 +2413,22 @@ def serve(app: OriginApp, host: str, port: int) -> ThreadingHTTPServer:
             try:
                 path = urlparse(self.path).path
                 match = MEDIA_RE.fullmatch(path) or ARTIFACT_RE.fullmatch(path)
+                mezz = method == "GET" and SOURCE_MEZZ_RE.fullmatch(path) is not None
             except ValueError:
                 match = None
+                mezz = False
             side = method in {"GET", "HEAD"} and match is not None and (
                 match.groupdict().get("kind") or match.groupdict().get("name")
             ) in SIDE_CONTENT_TYPES
-            if not side and not httpd.admit.acquire(blocking=False):
+            admit = httpd.admit_mezz if mezz else httpd.admit
+            if not side and not admit.acquire(blocking=False):
                 self._emit(503, b"overloaded\n", "text/plain", {"Retry-After": limits.RETRY_AFTER_S})
                 return
             try:
                 self._dispatch_admitted(method, headers)
             finally:
                 if not side:
-                    httpd.admit.release()
+                    admit.release()
 
         def _dispatch_admitted(self, method: str, headers=None) -> None:
             hdrs = headers if headers is not None else {key: value for key, value in self.headers.items()}
