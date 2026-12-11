@@ -24,7 +24,10 @@ import { loadEligibleLegacy } from "@/lib/flagged-unedited";
 import { isInstantFinishEnabledForOwner } from "@/lib/instant-finish-flag";
 import { resolveLiveOriginal } from "@/lib/private-source-read";
 import { readArtifactReady, readPublication } from "@/lib/revision-media-grant";
-import { readEditorPreparation } from "@/lib/revision-publication-read";
+import {
+	readEditorPreparation,
+	sourcePreparationIdentity,
+} from "@/lib/revision-publication-read";
 import { runPromise } from "@/lib/server";
 import {
 	assertFinishSourceKey,
@@ -245,7 +248,7 @@ async function readOwnerPrivateSource(
 			sourceKey?: string;
 		}>;
 		identity.preparationIdentity = JSON.stringify({
-			source: sources[0],
+			source: sourcePreparationIdentity(sources[0]),
 			relocations,
 		});
 		const source = sources.length === 1 ? sources[0] : undefined;
@@ -598,7 +601,10 @@ async function readFence(
 				.select()
 				.from(sourceRelocation)
 				.where(eq(sourceRelocation.videoId, videoId));
-			preparationIdentity = JSON.stringify({ source, relocations });
+			preparationIdentity = JSON.stringify({
+				source: sourcePreparationIdentity(source),
+				relocations,
+			});
 		}
 	}
 	return JSON.stringify({
