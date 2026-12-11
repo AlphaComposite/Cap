@@ -378,8 +378,12 @@ class MediaTests(unittest.TestCase):
 
     def _sweep_stale_pcm(self, original: Path) -> None:
         stale = time.time() - 8 * 86400
-        os.utime(lib_audio.presentation_pcm_path(original), (stale, stale))
+        self._set_pcm_last_use(lib_audio.presentation_pcm_path(original), stale)
         getattr(self.app, "sweep_disk_cache", lambda: None)()
+
+    def _set_pcm_last_use(self, pcm: Path, used: float) -> None:
+        marker = pcm.with_suffix(".ppcm.used")
+        os.utime(marker if marker.exists() else pcm, (used, used))
 
     def test_mezzanine_stss_sha_and_16k(self) -> None:
         key = self._write_source(15360, 16000)
@@ -413,11 +417,12 @@ class MediaTests(unittest.TestCase):
         drain_thumbnails()
         recently_used = time.time() - 6 * 86400
         stale = time.time() - 8 * 86400
-        os.utime(pcm, (recently_used, stale))
+        self._set_pcm_last_use(pcm, recently_used)
         getattr(self.app, "sweep_disk_cache", lambda: None)()
         self.assertTrue(pcm.is_file())
-        os.utime(pcm, (stale, stale))
-        getattr(self.app, "sweep_disk_cache", lambda: None)()
+        cutoff = int(stale)
+        self._set_pcm_last_use(pcm, cutoff)
+        self.assertIsNotNone(self.app._evict_idle_pcm(pcm, cutoff))
         self.assertFalse(pcm.exists())
         self._discard_segment(origin)
         status, _, rebuilt = self._req(url)
@@ -580,7 +585,7 @@ class MediaTests(unittest.TestCase):
         old_pcm_sha = json.loads(meta.read_text())["pcm_sha256"]
         drain_thumbnails()
         stale = time.time() - 8 * 86400
-        os.utime(pcm, (stale, stale))
+        self._set_pcm_last_use(pcm, stale)
         getattr(self.app, "sweep_disk_cache", lambda: None)()
         self.assertFalse(pcm.exists())
         self.assertEqual(json.loads(meta.read_text())["source_sha256"], first["sha256"])
@@ -609,7 +614,7 @@ class MediaTests(unittest.TestCase):
         retained = meta.read_bytes()
         drain_thumbnails()
         stale = time.time() - 8 * 86400
-        os.utime(pcm, (stale, stale))
+        self._set_pcm_last_use(pcm, stale)
         getattr(self.app, "sweep_disk_cache", lambda: None)()
         self.assertFalse(pcm.exists())
         run = subprocess.run
@@ -640,6 +645,7 @@ class MediaTests(unittest.TestCase):
         stale = time.time() - 8 * 86400
         for path in (original, mezz, pcm):
             os.utime(path, (stale, stale))
+        self._set_pcm_last_use(pcm, stale)
         drain_thumbnails()
         self.store.put_source(SourceRow(VIDEO, key, prepared["sha256"], "PURGED"))
         getattr(self.app, "sweep_disk_cache", lambda: None)()
@@ -671,7 +677,7 @@ class MediaTests(unittest.TestCase):
             lib_audio.prepare_presentation(original)
             retained = meta.read_bytes()
             stale = time.time() - 8 * 86400
-            os.utime(pcm, (stale, stale))
+            self._set_pcm_last_use(pcm, stale)
             getattr(self.app, "sweep_disk_cache", lambda: None)()
             self.assertFalse(pcm.exists())
             for decoded, rate.return_value in ((b"x" * len(exact), 48000), (exact[:8], 48000), (exact, 16000)):
@@ -689,7 +695,7 @@ class MediaTests(unittest.TestCase):
         self._prepare(self._write_source(15360, 48000))
         pcm = lib_audio.presentation_pcm_path(self.cache / "sources" / SOURCE / "original.mp4")
         stale = time.time() - 8 * 86400
-        os.utime(pcm, (stale, stale))
+        self._set_pcm_last_use(pcm, stale)
         sweep = threading.Thread(target=getattr(self.app, "sweep_disk_cache", lambda: None))
         status = []
         health = threading.Thread(target=lambda: status.append(self._req("/health")[0]))
@@ -713,19 +719,22 @@ class MediaTests(unittest.TestCase):
         sweep = getattr(self.app, "sweep_disk_cache", lambda: None)
         drain_thumbnails()
         with pcm.open("rb") as stream:
-            os.utime(pcm, (stale, stale))
+            self._set_pcm_last_use(pcm, stale)
             sweep()
             self.assertTrue(pcm.is_file())
             mapped = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ, trackfd=False)
         with mapped:
-            os.utime(pcm, (stale, stale))
+            self._set_pcm_last_use(pcm, stale)
             sweep()
             self.assertTrue(pcm.is_file())
-        with self.app._source_prepare_lock(SOURCE):
+        with lib_audio.source_cache_lock(original):
             worker = threading.Thread(target=sweep)
             worker.start()
             worker.join(5)
             self.assertFalse(worker.is_alive())
+            self.assertTrue(pcm.is_file())
+        with self.app._source_preparation(SOURCE):
+            sweep()
             self.assertTrue(pcm.is_file())
         sweep()
         self.assertFalse(pcm.exists())
@@ -741,7 +750,7 @@ class MediaTests(unittest.TestCase):
         pcm_size = pcm.stat().st_size
         stale = time.time() - 8 * 86400
         for candidate in (pcm, second / pcm.name):
-            os.utime(candidate, (stale, stale))
+            self._set_pcm_last_use(candidate, stale)
         evict = getattr(self.app, "_evict_idle_pcm", lambda *_: None)
         failed = []
 

@@ -336,8 +336,9 @@ class ProducerTests(unittest.TestCase):
         def present(_source: Path) -> str:
             return "present"
 
-        def cold(path: Path) -> dict:
+        def cold(path: Path, verified_sha: str) -> dict:
             calls["prepare"] += 1
+            self.assertEqual((path, verified_sha), (source, digest))
             stereo.astype("<f4").tofile(pcm)
             source.with_suffix(".mp4.ppcm.json").write_text(json.dumps(meta))
             return meta

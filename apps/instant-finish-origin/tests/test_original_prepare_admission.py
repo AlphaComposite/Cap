@@ -62,12 +62,12 @@ class OriginalPrepareAdmissionTests(unittest.TestCase):
         }).encode()})
 
     def admitted_control(self):
-        with patch.object(self.app, "_prepare_source_locked", return_value=self.app._json(200, {"ready": True})) as locked:
+        with patch.object(self.app, "_prepare_source_assets", return_value=self.app._json(200, {"ready": True})) as prepare:
             self.assertEqual(self.prepare()[0], 200)
-            locked.assert_called_once()
+            prepare.assert_called_once()
 
     def denied(self, key=KEY, video=VIDEO):
-        with patch.object(self.app, "_prepare_source_locked", side_effect=AssertionError("must not prepare")):
+        with patch.object(self.app, "_prepare_source_assets", side_effect=AssertionError("must not prepare")):
             response = self.prepare(key, video)
         self.assertEqual(response[0], 409)
         self.assertEqual(json.loads(response[1]), {"error": "source_key_mismatch"})
@@ -136,7 +136,7 @@ class OriginalPrepareAdmissionTests(unittest.TestCase):
     def test_peaks_cannot_borrow_prepare_original_exception(self):
         self.admitted_control()
         self.store.put_source(SourceRow(VIDEO, KEY, SHA, "LIVE"))
-        with patch.object(self.app, "_peaks_locked", side_effect=AssertionError("peaks cannot read original")):
+        with patch.object(self.app, "_source_peaks", side_effect=AssertionError("peaks cannot read original")):
             response = self.app._prepare_peaks(VIDEO, {"_body": json.dumps({
                 "sourceId": SOURCE, "sourceKey": KEY, "sourceSha256": SHA,
             }).encode()})

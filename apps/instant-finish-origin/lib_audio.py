@@ -20,8 +20,10 @@ import re
 import subprocess
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 from weakref import WeakValueDictionary
 
 import numpy as np
@@ -83,6 +85,10 @@ class PresentationSourceChanged(RuntimeError):
     pass
 
 
+class PresentationCacheChanged(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class AudioIndex:
     pts: np.ndarray
@@ -137,7 +143,8 @@ def private(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
-_SHA: dict[str, str] = {}
+FileIdentity = tuple[int, int, int, int, int]
+_SHA: dict[str, tuple[FileIdentity, str]] = {}
 
 
 def clear_sha_cache() -> None:
@@ -145,11 +152,34 @@ def clear_sha_cache() -> None:
 
 
 def _sha256(path: Path) -> str:
+    return _sha256_with_identity(path)[1]
+
+
+def stat_identity(info: os.stat_result) -> FileIdentity:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def file_identity(path: Path) -> FileIdentity | None:
+    try:
+        return stat_identity(path.stat())
+    except FileNotFoundError:
+        return None
+
+
+def pinned_path(stream: BinaryIO) -> Path:
+    return Path(f"/proc/{os.getpid()}/fd/{stream.fileno()}")
+
+
+def _sha256_with_identity(path: Path) -> tuple[FileIdentity, str]:
     key = str(path)
     found = _SHA.get(key)
-    if found is not None:
+    if found is not None and found[0] == file_identity(path):
         return found
-    found = _sha256_fresh(path)
+    with path.open("rb") as stream:
+        identity = stat_identity(os.fstat(stream.fileno()))
+        found = identity, _sha256_fresh(pinned_path(stream))
+        if file_identity(path) != identity:
+            raise PresentationSourceChanged(f"source changed while hashing {path}")
     _SHA[key] = found
     return found
 
@@ -187,6 +217,10 @@ def presentation_pcm_path(source: Path) -> Path:
 
 def presentation_meta_path(source: Path) -> Path:
     return source.with_suffix(source.suffix + ".ppcm.json")
+
+
+def presentation_last_use_path(pcm: Path) -> Path:
+    return pcm.with_suffix(".ppcm.used")
 
 
 def _parse_packet_lines(text: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -305,15 +339,17 @@ def audio_source_for(source: Path, timeline: Path) -> Path:
     instead of refusing the recording."""
     if _reusable_audio_index(source) is not None or _has_audio_stream(source):
         return source
-    source_sha = _sha256(source)
+    identity, source_sha = _sha256_with_identity(source)
     dest = source.with_name(f"silent-{source_sha[:32]}.m4a")
     if dest.is_file():
         return dest
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration",
-         "-of", "csv=p=0", str(timeline)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
-    )
+    with timeline.open("rb") as stream:
+        timeline_identity = stat_identity(os.fstat(stream.fileno()))
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration",
+             "-of", "csv=p=0", str(pinned_path(stream))],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.PROBE_TIMEOUT_S,
+        )
     try:
         duration = float(probe.stdout.decode().strip().splitlines()[0])
     except (ValueError, IndexError):
@@ -321,19 +357,25 @@ def audio_source_for(source: Path, timeline: Path) -> Path:
     if probe.returncode or not duration > 0:
         raise AudioRejected(f"refusing silent source without a video duration: {source.name}")
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.m4a")
-    result = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-         "-f", "lavfi", "-i", f"anullsrc=r={SR}:cl=stereo", "-t", f"{duration:.6f}",
-         "-c:a", "aac", "-b:a", AUDIO_BITRATE,
-         # Bind content (and so its sha / cache namespace) to this source, not just its duration.
-         "-metadata", f"comment=silent-for-source-sha256={source_sha}", str(tmp)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
-    )
-    if result.returncode:
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+             "-f", "lavfi", "-i", f"anullsrc=r={SR}:cl=stereo", "-t", f"{duration:.6f}",
+             "-c:a", "aac", "-b:a", AUDIO_BITRATE,
+             # Bind content (and so its sha / cache namespace) to this source, not just its duration.
+             "-metadata", f"comment=silent-for-source-sha256={source_sha}", str(tmp)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_duration(duration),
+        )
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
+        private(tmp)
+        with source_cache_lock(source):
+            _require_source_identity(source, identity)
+            _require_source_identity(timeline, timeline_identity)
+            if not dest.is_file():
+                os.replace(tmp, dest)
+    finally:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
-    private(tmp)
-    os.replace(tmp, dest)
     return dest
 
 
@@ -351,38 +393,27 @@ def probe_audio_rate(source: Path) -> int:
     return int(text[0].strip())
 
 
-def _read_presentation_record(dest: Path, meta: Path) -> dict | None:
-    if not dest.is_file() or not meta.is_file():
-        return None
-    try:
-        record = json.loads(meta.read_text())
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
+def _read_presentation_record(stream: BinaryIO) -> dict:
+    data = stream.read(16385)
+    if len(data) > 16384:
+        raise ValueError("presentation pcm record exceeds size limit")
+    record = json.loads(data)
     if not isinstance(record, dict):
-        return None
+        raise ValueError("invalid presentation pcm record")
+    return record
+
+
+def _valid_presentation_record(record: dict, size: int) -> bool:
     pcm_sha = record.get("pcm_sha256")
     if not isinstance(pcm_sha, str) or len(pcm_sha) != 64:
-        return None
+        return False
     samples = record.get("samples")
     if isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0:
-        return None
-    if dest.stat().st_size != samples * 8:
-        return None
-    if record.get("audio_stream") != _PRESENTATION_AUDIO_STREAM:
-        return None
+        return False
     input_rate = record.get("input_rate")
-    if not _supported_input_rate(input_rate):
-        return None
-    if record.get("resampled_from") != (None if input_rate == SR else input_rate):
-        return None
-    return record
-
-
-def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | None:
-    record = _read_presentation_record(dest, meta)
-    if record is None or record.get("source_sha256") != source_sha or _sha256_fresh(dest) != record["pcm_sha256"]:
-        return None
-    return record
+    return (size == samples * 8 and record.get("audio_stream") == _PRESENTATION_AUDIO_STREAM
+            and _supported_input_rate(input_rate)
+            and record.get("resampled_from") == (None if input_rate == SR else input_rate))
 
 
 def _presentation_binding(source: Path, source_sha: str, rate: int, pcm_sha: str, samples: int) -> dict:
@@ -402,16 +433,22 @@ def _matches_presentation_binding(record, binding: dict) -> bool:
     return isinstance(record, dict) and all(key in record and record[key] == value for key, value in binding.items())
 
 
-def can_restore_presentation(source: Path) -> bool:
-    dest = presentation_pcm_path(source)
-    record = _read_presentation_record(dest, presentation_meta_path(source))
-    if record is None:
+def can_restore_presentation(source: Path, input_file: BinaryIO, pcm: BinaryIO, meta: BinaryIO) -> bool:
+    try:
+        record = _read_presentation_record(meta)
+    except (OSError, ValueError):
         return False
-    source_sha = _sha256_fresh(source)
+    if not _valid_presentation_record(record, os.fstat(pcm.fileno()).st_size):
+        return False
+    input_path = pinned_path(input_file)
+    source_sha = _sha256_fresh(input_path)
     if record.get("source_sha256") != source_sha:
         return False
-    expected = _presentation_binding(source, source_sha, probe_audio_rate(source), record["pcm_sha256"], record["samples"])
-    return _matches_presentation_binding(record, expected) and _sha256_fresh(dest) == record["pcm_sha256"]
+    expected = _presentation_binding(
+        source, source_sha, probe_audio_rate(input_path), record["pcm_sha256"], record["samples"],
+    )
+    return (_matches_presentation_binding(record, expected)
+            and _sha256_fresh(pinned_path(pcm)) == record["pcm_sha256"])
 
 
 _PRESENTATION_LOCKS = WeakValueDictionary()
@@ -428,91 +465,154 @@ def source_cache_lock(source: Path):
         return lock
 
 
-def bind_verified_source(source: Path, source_sha: str) -> None:
-    _SHA[str(source)] = source_sha
-    meta = presentation_meta_path(source)
-    if presentation_pcm_path(source).is_file() or not meta.is_file():
-        return
-    record = json.loads(meta.read_text())
-    previous_sha = record.get("source_sha256") if isinstance(record, dict) else None
-    if isinstance(previous_sha, str) and previous_sha != source_sha and re.fullmatch(r"[a-f0-9]{64}", previous_sha):
-        meta.unlink()
+def _require_source_identity(source: Path, identity: FileIdentity) -> None:
+    if file_identity(source) != identity:
+        raise PresentationSourceChanged(f"presentation source changed for {source}")
 
 
-def prepare_presentation(source: Path) -> dict:
-    with source_cache_lock(source):
-        return _prepare_presentation(source)
+def prepare_presentation(source: Path, verified_sha: str | None = None) -> dict:
+    try:
+        return _prepare_presentation(source, verified_sha, allow_rebind=verified_sha is not None)
+    except PresentationCacheChanged:
+        return _prepare_presentation(source, verified_sha, allow_rebind=verified_sha is not None)
 
 
-def _prepare_presentation(source: Path, source_sha: str | None = None) -> dict:
+def _prepare_presentation(source: Path, expected_sha: str | None, *, allow_rebind: bool = False) -> dict:
     dest = presentation_pcm_path(source)
     meta = presentation_meta_path(source)
-    restoring = not dest.is_file() and meta.is_file()
-    if source_sha is None:
-        source_sha = _sha256_fresh(source) if restoring else _sha256(source)
-    reused = _reusable_presentation(dest, meta, source_sha)
-    if reused is not None:
-        reused = dict(reused)
-        reused["reused"] = True
-        return reused
-    retained = json.loads(meta.read_text()) if restoring else None
-    rate = probe_audio_rate(source)
+    lock = source_cache_lock(source)
+    with ExitStack() as stack:
+        with lock:
+            input_file = stack.enter_context(source.open("rb"))
+            identity = stat_identity(os.fstat(input_file.fileno()))
+            pcm_identity, meta_identity = file_identity(dest), file_identity(meta)
+            restoring = pcm_identity is None and meta_identity is not None
+            record = None
+            if meta_identity is not None:
+                try:
+                    with meta.open("rb") as stream:
+                        record = _read_presentation_record(stream)
+                except (OSError, ValueError):
+                    if restoring:
+                        raise
+            pcm = None
+            if pcm_identity is not None and record is not None and _valid_presentation_record(record, pcm_identity[2]):
+                pcm = stack.enter_context(dest.open("rb"))
+                if stat_identity(os.fstat(pcm.fileno())) != pcm_identity:
+                    raise PresentationCacheChanged(f"presentation pcm changed for {source}")
+            cached = _SHA.get(str(source))
+
+        input_path = pinned_path(input_file)
+        if restoring or cached is None or cached[0] != identity:
+            source_sha = _sha256_fresh(input_path)
+        else:
+            source_sha = cached[1]
+        if expected_sha is not None and source_sha != expected_sha:
+            raise PresentationSourceChanged(f"presentation source changed for {source}")
+        retained = record if restoring else None
+        if allow_rebind and retained is not None:
+            previous_sha = retained.get("source_sha256")
+            if (isinstance(previous_sha, str) and re.fullmatch(r"[a-f0-9]{64}", previous_sha)
+                    and previous_sha != source_sha):
+                retained = None
+        reusable = (pcm is not None and record.get("source_sha256") == source_sha
+                    and _sha256_fresh(pinned_path(pcm)) == record["pcm_sha256"])
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            if not reusable:
+                record = _decode_presentation(source, input_path, source_sha, tmp, retained)
+            with lock:
+                _require_source_identity(source, identity)
+                if (file_identity(dest), file_identity(meta)) != (pcm_identity, meta_identity):
+                    raise PresentationCacheChanged(f"presentation pcm changed for {source}")
+                _SHA[str(source)] = (identity, source_sha)
+                if not reusable:
+                    if retained is None:
+                        dest.unlink(missing_ok=True)
+                        atomic_write(meta, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
+                    os.replace(tmp, dest)
+                presentation_last_use_path(dest).touch(mode=0o600)
+            return {**record, "reused": True} if reusable else record
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _decode_presentation(source: Path, input_path: Path, source_sha: str, tmp: Path, retained: dict | None) -> dict:
+    rate = probe_audio_rate(input_path)
     audio_rate_policy(rate)
     started = time.perf_counter()
-    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if dest.exists():
-        dest.unlink()
-    if not restoring:
-        meta.unlink(missing_ok=True)
-    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        result = subprocess.run(
-            [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-                "-map", _PRESENTATION_AUDIO_STREAM,
-                "-vn", "-ac", "2", "-ar", str(SR), "-f", "f32le", str(tmp),
-            ],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
-        )
-        if result.returncode:
-            raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
-        nbytes = tmp.stat().st_size
-        if not nbytes or nbytes % 8:
-            raise RuntimeError(f"invalid presentation pcm length {nbytes}")
-        record = _presentation_binding(source, source_sha, rate, _sha256_fresh(tmp), nbytes // 8)
-        if restoring:
-            if not _matches_presentation_binding(retained, record):
-                logging.getLogger(__name__).error("presentation PCM regeneration mismatch")
-                raise RuntimeError(f"presentation pcm regeneration mismatch for {source}")
-            record = retained
-        else:
-            record["prepare_ms"] = round((time.perf_counter() - started) * 1000, 3)
-            atomic_write(meta, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
-        private(tmp)
-        os.replace(tmp, dest)
-        return record
-    finally:
-        tmp.unlink(missing_ok=True)
+    result = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(input_path),
+            "-map", _PRESENTATION_AUDIO_STREAM,
+            "-vn", "-ac", "2", "-ar", str(SR), "-f", "f32le", str(tmp),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(input_path),
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
+    nbytes = tmp.stat().st_size
+    if not nbytes or nbytes % 8:
+        raise RuntimeError(f"invalid presentation pcm length {nbytes}")
+    record = _presentation_binding(source, source_sha, rate, _sha256_fresh(tmp), nbytes // 8)
+    private(tmp)
+    if retained is not None:
+        if not _matches_presentation_binding(retained, record):
+            logging.getLogger(__name__).error("presentation PCM regeneration mismatch")
+            raise RuntimeError(f"presentation pcm regeneration mismatch for {source}")
+        return retained
+    record["prepare_ms"] = round((time.perf_counter() - started) * 1000, 3)
+    return record
 
 
 def load_presentation(source: Path, expected_sha: str | None = None) -> tuple[np.ndarray, dict]:
+    identity, source_sha = _sha256_with_identity(source)
+    if expected_sha is not None and source_sha != expected_sha:
+        raise PresentationSourceChanged(f"presentation source changed for {source}")
+    snapshot = _map_presentation(source, source_sha, identity)
+    if snapshot is None:
+        try:
+            _prepare_presentation(source, source_sha)
+        except PresentationCacheChanged:
+            pass
+        snapshot = _map_presentation(source, source_sha, identity)
+    if snapshot is None:
+        raise RuntimeError(f"presentation pcm missing for {source}")
+    pcm, record = snapshot
+    return pcm.reshape(-1, 2), record
+
+
+def _map_presentation(
+    source: Path, source_sha: str, identity: FileIdentity | None = None, *, strict: bool = False,
+) -> tuple[np.ndarray, dict] | None:
+    dest = presentation_pcm_path(source)
+    meta = presentation_meta_path(source)
     with source_cache_lock(source):
-        meta = presentation_meta_path(source)
-        dest = presentation_pcm_path(source)
+        if identity is not None:
+            _require_source_identity(source, identity)
+        if strict and not (dest.is_file() and meta.is_file()):
+            return None
         if not meta.is_file():
             raise RuntimeError(f"presentation pcm record missing for {source}")
-        cold = not dest.is_file()
-        source_sha = _sha256_fresh(source) if cold else _sha256(source)
-        if expected_sha is not None and source_sha != expected_sha:
-            raise PresentationSourceChanged(f"presentation source changed for {source}")
-        record = json.loads(meta.read_text())
+        with meta.open("rb") as stream:
+            record = _read_presentation_record(stream)
         if record.get("source_sha256") != source_sha:
             raise RuntimeError(f"presentation pcm is not bound to {source}")
-        if cold:
-            record = _prepare_presentation(source, source_sha)
-        if dest.stat().st_size != int(record["samples"]) * 8:
-            raise RuntimeError(f"presentation pcm length does not match its record for {source}")
-        return np.memmap(dest, dtype="<f4", mode="r").reshape(-1, 2), record
+        if not dest.is_file():
+            return None
+        with dest.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size != int(record["samples"]) * 8 or (strict and not _valid_presentation_record(record, size)):
+                raise RuntimeError(f"presentation pcm length or binding invalid for {source}")
+            mapped = np.memmap(stream, dtype="<f4", mode="r")
+        presentation_last_use_path(dest).touch(mode=0o600)
+        return mapped, record
+
+
+def acquire_peaks_pcm(
+    source: Path, source_sha: str, identity: FileIdentity | None = None,
+) -> tuple[np.ndarray, dict] | None:
+    return _map_presentation(source, source_sha, identity, strict=True)
 
 
 def _read_presentation(pcm: np.ndarray, lo: int, hi: int) -> np.ndarray:
@@ -1520,6 +1620,7 @@ def reduce_presentation_peaks(
     *,
     chunk_frames: int = PEAKS_CHUNK_FRAMES,
     source_duration: float | None = None,
+    snapshot: tuple[np.ndarray, dict] | None = None,
 ) -> bytes:
     _require_peaks_sha(source_sha256)
     if (
@@ -1533,15 +1634,15 @@ def reduce_presentation_peaks(
     window_samples = None
     if source_duration is not None:
         window_samples = peaks_window_samples(peaks_source_window(source_duration))
-    dest = presentation_pcm_path(source)
-    if _reusable_presentation(dest, presentation_meta_path(source), source_sha256) is None:
+    if snapshot is None:
+        snapshot = acquire_peaks_pcm(source, source_sha256)
+    if snapshot is None:
         raise RuntimeError(f"presentation pcm is not bound to {source.name}")
-    if not dest.is_file():
-        raise RuntimeError(f"presentation pcm missing for {source.name}")
-    nbytes = dest.stat().st_size
-    if nbytes % 8:
-        raise RuntimeError(f"presentation pcm length {nbytes} is not a stereo frame")
-    pcm_frames = nbytes // 8
+    mapped, record = snapshot
+    if (record.get("source_sha256") != source_sha256
+            or hashlib.sha256(memoryview(mapped).cast("B")).hexdigest() != record["pcm_sha256"]):
+        raise RuntimeError(f"presentation pcm is not bound to {source.name}")
+    pcm_frames = len(mapped) // 2
     frames = pcm_frames if window_samples is None else window_samples
     pair_count = math.ceil(frames / PEAKS_SAMPLES_PER_PAIR) if frames else 0
     if pair_count > PEAKS_MAX_PAIR_COUNT:
@@ -1551,31 +1652,27 @@ def reduce_presentation_peaks(
     readable = pcm_frames if window_samples is None else min(pcm_frames, window_samples)
     if readable == 0:
         return bytes(out)
-    mapped = np.memmap(dest, dtype="<f4", mode="r")
-    try:
-        for start in range(0, readable, chunk_frames):
-            end = min(readable, start + chunk_frames)
-            window = np.array(mapped[start * 2 : end * 2], dtype=np.float32, copy=True)
-            left = window[0::2]
-            right = window[1::2]
-            mono = (left + right) * np.float32(0.5)
-            finite = np.isfinite(mono)
-            if not bool(np.any(finite)):
-                cleaned = np.zeros(mono.shape, np.float32)
-            else:
-                cleaned = np.where(finite, mono, np.float32(0.0))
-            offset = 0
-            count = int(cleaned.shape[0])
-            while offset < count:
-                bucket_end = min(offset + PEAKS_SAMPLES_PER_PAIR, count)
-                bucket = cleaned[offset:bucket_end]
-                pair_index = (start + offset) // PEAKS_SAMPLES_PER_PAIR
-                pos = PEAKS_HEADER_BYTES + pair_index * 2
-                out[pos] = quantize_peak_sample(float(bucket.min())) & 0xFF
-                out[pos + 1] = quantize_peak_sample(float(bucket.max())) & 0xFF
-                offset = bucket_end
-    finally:
-        del mapped
+    for start in range(0, readable, chunk_frames):
+        end = min(readable, start + chunk_frames)
+        window = np.array(mapped[start * 2 : end * 2], dtype=np.float32, copy=True)
+        left = window[0::2]
+        right = window[1::2]
+        mono = (left + right) * np.float32(0.5)
+        finite = np.isfinite(mono)
+        if not bool(np.any(finite)):
+            cleaned = np.zeros(mono.shape, np.float32)
+        else:
+            cleaned = np.where(finite, mono, np.float32(0.0))
+        offset = 0
+        count = int(cleaned.shape[0])
+        while offset < count:
+            bucket_end = min(offset + PEAKS_SAMPLES_PER_PAIR, count)
+            bucket = cleaned[offset:bucket_end]
+            pair_index = (start + offset) // PEAKS_SAMPLES_PER_PAIR
+            pos = PEAKS_HEADER_BYTES + pair_index * 2
+            out[pos] = quantize_peak_sample(float(bucket.min())) & 0xFF
+            out[pos + 1] = quantize_peak_sample(float(bucket.max())) & 0xFF
+            offset = bucket_end
     return bytes(out)
 
 

@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO
@@ -269,6 +269,22 @@ def _download_identity(info: os.stat_result, digest: str) -> tuple:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, digest)
 
 
+def _pcm_last_use(marker: Path, pcm: os.stat_result) -> tuple[float, lib_audio.FileIdentity | None]:
+    try:
+        info = marker.stat()
+    except FileNotFoundError:
+        return pcm.st_mtime, None
+    return info.st_mtime, lib_audio.stat_identity(info)
+
+
+def _open_cache_snapshot(path: Path) -> BinaryIO:
+    stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        stream.close()
+        raise OSError("cache snapshot is not a regular file")
+    return stream
+
+
 def _cache_file_open(info: os.stat_result) -> bool:
     for fd in Path("/proc/self/fd").iterdir():
         try:
@@ -447,6 +463,8 @@ class OriginApp:
         self.max_inflight = limits.MAX_INFLIGHT if max_inflight is None else max_inflight
         self._origins: dict[str, tuple[lib_origin.Origin, float]] = {}
         self._lock = threading.Lock()
+        self._source_preparations: dict[str, threading.Event] = {}
+        self._source_preparations_lock = threading.Lock()
         self._downloads: dict[str, DownloadJob] = {}
         self._download_lock = threading.Lock()
         self.download_gate: Callable[[], None] | None = None
@@ -629,8 +647,20 @@ class OriginApp:
             },
         )
 
-    def _source_prepare_lock(self, cache_id: str):
-        return lib_audio.source_cache_lock(self.cache / "sources" / cache_id / "original.mp4")
+    @contextmanager
+    def _source_preparation(self, cache_id: str):
+        while True:
+            with self._source_preparations_lock:
+                active = self._source_preparations.get(cache_id)
+                if active is None:
+                    self._source_preparations[cache_id] = threading.Event()
+                    break
+            active.wait()
+        try:
+            yield
+        finally:
+            with self._source_preparations_lock:
+                self._source_preparations.pop(cache_id).set()
 
     def _prepare_peaks(self, video_id: str, headers) -> tuple[int, bytes, str, dict[str, str]]:
         try:
@@ -654,10 +684,9 @@ class OriginApp:
         if row is None or row.sha256 != expected:
             return self._json(409, {"error": "source_key_mismatch"})
         cache_id = cache_source_id(source_id)
-        with self._source_prepare_lock(cache_id):
-            return self._peaks_locked(video_id, cache_id, key, expected, source_duration)
+        return self._source_peaks(video_id, cache_id, key, expected, source_duration)
 
-    def _peaks_locked(
+    def _source_peaks(
         self,
         video_id: str,
         cache_id: str,
@@ -666,25 +695,32 @@ class OriginApp:
         source_duration: float | None = None,
     ) -> tuple[int, bytes, str, dict[str, str]]:
         try:
-            original = self._materialize_original(cache_id, key)
-            file_sha = lib_origin.sha256_file(original)
-            if file_sha != expected:
-                return self._json(409, {"error": "source_key_mismatch"})
-            dest = lib_audio.presentation_pcm_path(original)
-            meta = lib_audio.presentation_meta_path(original)
-            if dest.is_file() and meta.is_file():
-                if lib_audio._reusable_presentation(dest, meta, file_sha) is None:
-                    raise RuntimeError("presentation pcm failed integrity check")
-            else:
-                status = lib_audio.audio_track_status(original)
-                if status == "absent":
-                    return self._peaks_body(file_sha, "none", lib_audio.encode_no_audio_peaks(file_sha))
-                with _A1_SLOT:
-                    lib_audio.bind_verified_source(original, file_sha)
-                    lib_audio.prepare_presentation(original)
+            with self._source_preparation(cache_id):
+                original = self._materialize_original(cache_id, key)
+            with original.open("rb") as stream:
+                identity = lib_audio.stat_identity(os.fstat(stream.fileno()))
+                source_snapshot = lib_audio.pinned_path(stream)
+                file_sha = lib_origin.sha256_file(source_snapshot)
+                if file_sha != expected:
+                    return self._json(409, {"error": "source_key_mismatch"})
+                snapshot = lib_audio.acquire_peaks_pcm(original, file_sha, identity)
+                if snapshot is None:
+                    status = lib_audio.audio_track_status(source_snapshot)
+                    if status == "absent":
+                        with lib_audio.source_cache_lock(original):
+                            if lib_audio.file_identity(original) != identity:
+                                return self._json(409, {"error": "source_key_mismatch"})
+                        return self._peaks_body(file_sha, "none", lib_audio.encode_no_audio_peaks(file_sha))
+                    with _A1_SLOT:
+                        lib_audio.prepare_presentation(original, file_sha)
+                    snapshot = lib_audio.acquire_peaks_pcm(original, file_sha, identity)
+                    if snapshot is None:
+                        raise RuntimeError("presentation pcm missing after preparation")
             peaks = lib_audio.reduce_presentation_peaks(
-                original, file_sha, source_duration=source_duration
+                original, file_sha, source_duration=source_duration, snapshot=snapshot,
             )
+        except lib_audio.PresentationSourceChanged:
+            return self._json(409, {"error": "source_key_mismatch"})
         except lib_audio.AudioRejected:
             return self._json(409, {"error": "audio_rejected"})
         except limits.InputRejected:
@@ -728,21 +764,7 @@ class OriginApp:
         cache_id = cache_source_id(source_id)
         if not self._admit_prepare_key(video_id, key):
             return self._json(409, {"error": "source_key_mismatch"})
-        # Overlapping editor opens share one build temp. Publishing a mezz before its
-        # bind exists made the next open treat a corrupt file as ready and return 409.
-        with self._source_prepare_lock(cache_id):
-            if not self._admit_prepare_key(video_id, key):
-                return self._json(409, {"error": "source_key_mismatch"})
-            scope = nullcontext()
-            if key.endswith("/result.mp4") and isinstance(self.objects, PresignedObjectStore):
-                scope = self.objects.prepare_original(
-                    video_id, key, lambda: self._admit_prepare_key(video_id, key)
-                )
-            try:
-                with scope:
-                    return self._prepare_source_locked(video_id, cache_id, source_id, key)
-            except StorageError:
-                return self._json(409, {"error": "source_key_mismatch"})
+        return self._prepare_source_assets(video_id, cache_id, source_id, key)
 
     def _admit_prepare_key(self, video_id: str, key: str, *, original_prepare: bool = True) -> bool:
         if key.lower().endswith("result.mp4"):
@@ -784,32 +806,46 @@ class OriginApp:
             return None
         return bind
 
-    def _prepare_source_locked(
-        self, video_id: str, cache_id: str, source_id: str, key: str
-    ) -> tuple[int, bytes, str, dict[str, str]]:
-        try:
+    def _materialize_for_prepare(self, video_id: str, cache_id: str, key: str) -> tuple[Path, ObjectIdentity | None]:
+        scope = nullcontext()
+        if key.endswith("/result.mp4") and isinstance(self.objects, PresignedObjectStore):
+            scope = self.objects.prepare_original(video_id, key, lambda: self._admit_prepare_key(video_id, key))
+        with scope:
             # Capture identity before GET: copy may journal COPIED as GET finishes.
             # No original HEAD is allowed after that gate closes.
             identity = self.objects.head(key) if key.endswith("/result.mp4") else None
             original = (self._materialize_original(cache_id, key, identity=identity) if identity is not None
                         else self._materialize_original(cache_id, key))
-            rejected = _reject_bad_media(original)
-            if rejected:
-                return self._text(400, b"bad media")
-            mezz = original.with_name("mezz.mp4")
-            bind_path = mezz.with_suffix(".source-bind.json")
-            bind = self._bound_mezzanine(original, mezz, bind_path, video_id)
-            if bind is None:
-                _log_failed("source-prepare", reason="MezzanineUnbound", video=video_id)
-                return self._text(500, b"unavailable")
-            self._remember_sha(key, bind["source_sha256"], identity=identity)
-            lib_audio.bind_verified_source(original, bind["source_sha256"])
-            audio = lib_audio.audio_source_for(original, mezz)
-            lib_audio.build_audio_index(audio)
-            lib_audio.prepare_presentation(audio)
-            warm = lib_origin.warm_for_source(cache_id, mezz, audio)
-            self._remember_source(video_id, cache_id, key)
-            probed = _probe_source(original, bind)
+        return original, identity
+
+    def _prepare_source_assets(
+        self, video_id: str, cache_id: str, source_id: str, key: str
+    ) -> tuple[int, bytes, str, dict[str, str]]:
+        try:
+            with self._source_preparation(cache_id):
+                if not self._admit_prepare_key(video_id, key):
+                    return self._json(409, {"error": "source_key_mismatch"})
+                original, identity = self._materialize_for_prepare(video_id, cache_id, key)
+                rejected = _reject_bad_media(original)
+                if rejected:
+                    return self._text(400, b"bad media")
+                mezz = original.with_name("mezz.mp4")
+                bind_path = mezz.with_suffix(".source-bind.json")
+                bind = self._bound_mezzanine(original, mezz, bind_path, video_id)
+                if bind is None:
+                    _log_failed("source-prepare", reason="MezzanineUnbound", video=video_id)
+                    return self._text(500, b"unavailable")
+                self._remember_sha(key, bind["source_sha256"], identity=identity)
+                audio = lib_audio.audio_source_for(original, mezz)
+                index = lib_audio.build_audio_index(audio)
+                original_identity = lib_audio.file_identity(original)
+                warm = lib_origin.warm_for_source(cache_id, mezz, audio)
+                probed = _probe_source(original, bind)
+            lib_audio.prepare_presentation(audio, index["source_sha256"])
+            with lib_audio.source_cache_lock(original):
+                if lib_audio.file_identity(original) != original_identity:
+                    return self._json(409, {"error": "source_key_mismatch"})
+                self._remember_source(video_id, cache_id, key)
         except limits.InputRejected:
             return self._text(400, b"bad media")
         except lib_audio.AudioRejected:
@@ -1464,26 +1500,52 @@ with http.open(request, timeout=15) as response:
         print(f"cache-sweep files_evicted={len(evicted)} bytes_freed={sum(evicted)} cache_total_bytes={total}", flush=True)
 
     def _evict_idle_pcm(self, path: Path, cutoff: float) -> int | None:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or max(info.st_atime, info.st_mtime) >= cutoff:
-            return None
         source = path.with_suffix("")
+        meta = lib_audio.presentation_meta_path(source)
+        used = lib_audio.presentation_last_use_path(path)
         lock = lib_audio.source_cache_lock(source)
-        if not lock.acquire(blocking=False):
-            return None
-        try:
-            current = path.lstat()
-            if (os.path.samestat(current, info)
-                    and current.st_mtime_ns == info.st_mtime_ns and current.st_ctime_ns == info.st_ctime_ns
-                    and current.st_size == info.st_size
-                    and max(current.st_atime, current.st_mtime) < cutoff
-                    and source.is_file() and not _cache_file_open(current)
-                    and lib_audio.can_restore_presentation(source)):
+        paths = (source, path, meta)
+        with ExitStack() as pins:
+            if not lock.acquire(blocking=False):
+                return None
+            try:
+                info = path.lstat()
+                last_use, marker_identity = _pcm_last_use(used, info)
+                if (not stat.S_ISREG(info.st_mode) or last_use > cutoff
+                        or self._source_preparation_active(path.parent.name) or _cache_file_open(info)):
+                    return None
+                try:
+                    input_file, pcm, sidecar = tuple(pins.enter_context(_open_cache_snapshot(item)) for item in paths)
+                except FileNotFoundError:
+                    return None
+                identities = tuple(lib_audio.stat_identity(os.fstat(stream.fileno()))
+                                   for stream in (input_file, pcm, sidecar))
+            finally:
+                lock.release()
+            if not lib_audio.can_restore_presentation(source, input_file, pcm, sidecar):
+                return None
+            if not lock.acquire(blocking=False):
+                return None
+            try:
+                current = path.lstat()
+                current_use = _pcm_last_use(used, current)
+                if (identities != tuple(lib_audio.file_identity(item) for item in paths)
+                        or lib_audio.stat_identity(current) != lib_audio.stat_identity(info)
+                        or current_use != (last_use, marker_identity) or current_use[0] > cutoff
+                        or self._source_preparation_active(path.parent.name)):
+                    return None
+                pins.close()
+                if _cache_file_open(current):
+                    return None
                 path.unlink()
+                used.unlink(missing_ok=True)
                 return current.st_size
-        finally:
-            lock.release()
-        return None
+            finally:
+                lock.release()
+
+    def _source_preparation_active(self, cache_id: str) -> bool:
+        with self._source_preparations_lock:
+            return cache_id in self._source_preparations
 
     def _identity(self, key: str) -> ObjectIdentity | None:
         now = time.monotonic()
@@ -1575,23 +1637,22 @@ with http.open(request, timeout=15) as response:
         dest = root / "original.mp4"
         if self._local_bind_matches(dest, key):
             return dest
-        had_local = dest.is_file()
-        self.objects.get_to(key, dest)
-        if had_local:
-            self.download_builds += 1
-        private(dest)
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.fetch")
         try:
+            self.objects.get_to(key, tmp)
             head = identity if identity is not None else self.objects.head(key)
-        except Exception:
-            dest.unlink(missing_ok=True)
-            raise
-        atomic_write(
-            dest.with_name("original.fingerprint.json"),
-            json.dumps(
-                {"etag": head.etag, "version": head.version, "size": head.size}
-            ).encode(),
-            sync=False,
-        )
+            private(tmp)
+            with lib_audio.source_cache_lock(dest):
+                had_local = dest.is_file()
+                os.replace(tmp, dest)
+                atomic_write(
+                    dest.with_name("original.fingerprint.json"),
+                    json.dumps({"etag": head.etag, "version": head.version, "size": head.size}).encode(),
+                )
+            if had_local:
+                self.download_builds += 1
+        finally:
+            tmp.unlink(missing_ok=True)
         return dest
 
     def _write_captions(self, revision_id: str, headers) -> tuple[int, bytes, str, dict[str, str]]:
