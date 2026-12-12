@@ -49,6 +49,7 @@ const PART_BYTES = 8 * 1024 * 1024;
 // ponytail: Spool ceiling is available space minus 10 GiB for MySQL and the origin cache.
 const DOWNLOAD_SCRATCH_RESERVE_BYTES = 10 * 1024 ** 3;
 let reservedDownloadScratchBytes = 0;
+let downloadScratchWriteCount = 0;
 const SHA = /^[a-f0-9]{64}$/;
 const NAMESPACE = /^[a-f0-9]{64}(\/[a-f0-9]{64}){3}$/;
 
@@ -56,21 +57,28 @@ export class DownloadScratchSpaceLow extends Error {
 	override name = "DownloadScratchSpaceLow";
 }
 
-async function downloadScratchAvailableBytes(): Promise<number> {
-	const { bavail, bsize } = await statfs(tmpdir());
-	return bavail * bsize;
+async function reserveDownloadScratchSpace(
+	size: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	for (;;) {
+		const writeCount = downloadScratchWriteCount;
+		const { bavail, bsize } = await statfs(tmpdir());
+		signal?.throwIfAborted();
+		// A completed write may have released its reservation after statfs sampled free space.
+		if (writeCount !== downloadScratchWriteCount) continue;
+		if (
+			bavail * bsize <
+			DOWNLOAD_SCRATCH_RESERVE_BYTES + size + reservedDownloadScratchBytes
+		)
+			throw new DownloadScratchSpaceLow("Insufficient space for MP4 spool");
+		reservedDownloadScratchBytes += size;
+		return;
+	}
 }
 
-function checkDownloadScratchSpace(free: number, size = 0): void {
-	if (
-		free <
-		DOWNLOAD_SCRATCH_RESERVE_BYTES + size + reservedDownloadScratchBytes
-	)
-		throw new DownloadScratchSpaceLow("Insufficient space for MP4 spool");
-}
-
-export async function requireDownloadScratchSpace(): Promise<void> {
-	checkDownloadScratchSpace(await downloadScratchAvailableBytes());
+export function requireDownloadScratchSpace(): Promise<void> {
+	return reserveDownloadScratchSpace(0);
 }
 
 export function downloadTransferMs(durationSeconds: unknown): number {
@@ -273,6 +281,7 @@ export async function persistVerifiedArtifact(input: {
 	const hash = createHash("sha256");
 	let count = 0;
 	let sha256: string | undefined;
+	let reserved = 0;
 	const chunks = async function* () {
 		for (;;) {
 			input.signal.throwIfAborted();
@@ -283,6 +292,11 @@ export async function persistVerifiedArtifact(input: {
 			if (count > size) throw new Error("DownloadLengthMismatch");
 			hash.update(value);
 			yield value;
+			if (reserved && value.byteLength) {
+				reserved -= value.byteLength;
+				reservedDownloadScratchBytes -= value.byteLength;
+				downloadScratchWriteCount++;
+			}
 		}
 		if (count !== size) throw new Error("DownloadLengthMismatch");
 		sha256 = hash.digest("hex");
@@ -291,7 +305,6 @@ export async function persistVerifiedArtifact(input: {
 	};
 	let spoolDir: string | undefined;
 	let spool: FileHandle | undefined;
-	let reserved = 0;
 	let uploadId: string | undefined;
 	let versionId: string | undefined;
 	const parts: { ETag: string; PartNumber: number }[] = [];
@@ -319,10 +332,7 @@ export async function persistVerifiedArtifact(input: {
 			versionId = uploaded.VersionId;
 		} else {
 			if (input.spoolMultipart) {
-				const free = await downloadScratchAvailableBytes();
-				input.signal.throwIfAborted();
-				checkDownloadScratchSpace(free, size);
-				reservedDownloadScratchBytes += size;
+				await reserveDownloadScratchSpace(size, input.signal);
 				reserved = size;
 				spoolDir = await mkdtemp(join(tmpdir(), "cap-download-"));
 				const path = join(spoolDir, "download");

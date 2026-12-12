@@ -36,6 +36,7 @@ import {
 	hlsArtifactNames,
 	persistRevisionDownload,
 	persistRevisionHls,
+	persistVerifiedArtifact,
 	readDurableHlsArtifact,
 	streamDurableDownload,
 	verifiedDownloadReceipt,
@@ -231,6 +232,47 @@ describe("immutable verified edited artifacts", () => {
 		expect(backend.commands).toHaveLength(0);
 		expect(mkdtemp).not.toHaveBeenCalled();
 		expect(open).not.toHaveBeenCalled();
+	});
+	it("review2 mezz spool already on disk then a physically safe download", async () => {
+		const reserve = 10 * 1024 ** 3;
+		const initialFree = reserve + 20 * 1024 ** 2;
+		const mezzBytes = Buffer.alloc(9 * 1024 ** 2, 1);
+		const downloadBytes = Buffer.alloc(9 * 1024 ** 2, 2);
+		vi.mocked(statfs, { partial: true }).mockResolvedValueOnce({
+			bavail: initialFree,
+			bsize: 1,
+		});
+		const mezz = store();
+		const download = store();
+		const client = {
+			async send(command: unknown) {
+				if (command instanceof CreateMultipartUploadCommand) {
+					vi.mocked(statfs, { partial: true }).mockResolvedValueOnce({
+						bavail: initialFree - mezzBytes.length,
+						bsize: 1,
+					});
+					await expect(
+						persist(download, origin(downloadBytes)),
+					).resolves.toMatchObject({
+						validation: "verified",
+						size: downloadBytes.length,
+					});
+				}
+				return mezz.send(command);
+			},
+		} as unknown as S3Client;
+		await expect(
+			persistVerifiedArtifact({
+				body: new Blob([new Uint8Array(mezzBytes)]).stream(),
+				size: mezzBytes.length,
+				key: "private/source/video1234/a1/mezz.mp4",
+				contentType: "video/mp4",
+				spoolMultipart: true,
+				signal: AbortSignal.timeout(5000),
+				bucket: "private",
+				client,
+			}),
+		).resolves.toMatchObject({ size: mezzBytes.length });
 	});
 	it.each([
 		{ name: "InternalError", $metadata: { httpStatusCode: 500 } },

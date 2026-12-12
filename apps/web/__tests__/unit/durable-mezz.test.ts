@@ -565,8 +565,6 @@ describe("durable mezz worker", () => {
 		});
 		const send = vi.fn(async (command: CreateMultipartUploadCommand) => {
 			expect(command).toBeInstanceOf(CreateMultipartUploadCommand);
-			if (command.input.Key?.endsWith("/mezz.mp4")) return {};
-			await run();
 			return {};
 		});
 		const client = { send } as unknown as S3Client;
@@ -593,7 +591,16 @@ describe("durable mezz worker", () => {
 							"X-Cap-Generation": String(identity.generation),
 							"X-Cap-Namespace": Array(4).fill("a".repeat(64)).join("/"),
 						}),
-						body: new Response(new Uint8Array(bytes)).body,
+						body: new ReadableStream<Uint8Array>(
+							{
+								async pull(controller) {
+									await run();
+									controller.enqueue(bytes);
+									controller.close();
+								},
+							},
+							{ highWaterMark: 0 },
+						),
 					}),
 				},
 				signal: new AbortController().signal,
