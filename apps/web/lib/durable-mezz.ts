@@ -68,6 +68,10 @@ class OriginMezzSidecarMismatch extends Error {
 	override name = "OriginMezzSidecarMismatch";
 }
 
+class DurableMezzLeaseLost extends Error {
+	override name = "DurableMezzLeaseLost";
+}
+
 function retryDelay(attempts: number) {
 	return Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** (attempts - 1));
 }
@@ -195,23 +199,27 @@ async function claim(database: Database, videoId: Candidate["videoId"]) {
 	});
 }
 
+type Claimed = NonNullable<Awaited<ReturnType<typeof claim>>>;
+
+function leaseCondition({ source, token }: Claimed) {
+	return and(
+		eq(sourceObject.videoId, source.videoId),
+		sql`BINARY ${sourceObject.sha256} = BINARY ${source.sha256}`,
+		sql`BINARY ${sourceObject.a1Digest} = BINARY ${source.a1Digest}`,
+		sql`JSON_UNQUOTE(JSON_EXTRACT(${sourceObject.durableMezz}, '$.leaseToken')) = ${token}`,
+		sql`CAST(JSON_UNQUOTE(JSON_EXTRACT(${sourceObject.durableMezz}, '$.leaseUntilMs')) AS UNSIGNED) > UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000`,
+	);
+}
+
 async function finish(
 	database: Database,
-	{ source, token }: NonNullable<Awaited<ReturnType<typeof claim>>>,
+	claimed: Claimed,
 	state: Record<string, unknown>,
 ) {
 	await database
 		.update(sourceObject)
-		.set({ durableMezz: { ...identityOf(source), ...state } })
-		.where(
-			and(
-				eq(sourceObject.videoId, source.videoId),
-				sql`BINARY ${sourceObject.sha256} = BINARY ${source.sha256}`,
-				sql`BINARY ${sourceObject.a1Digest} = BINARY ${source.a1Digest}`,
-				sql`JSON_UNQUOTE(JSON_EXTRACT(${sourceObject.durableMezz}, '$.leaseToken')) = ${token}`,
-				sql`CAST(JSON_UNQUOTE(JSON_EXTRACT(${sourceObject.durableMezz}, '$.leaseUntilMs')) AS UNSIGNED) > UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000`,
-			),
-		);
+		.set({ durableMezz: { ...identityOf(claimed.source), ...state } })
+		.where(leaseCondition(claimed));
 }
 
 async function persistMezzFile({
@@ -221,6 +229,7 @@ async function persistMezzFile({
 	name,
 	expectedSha256,
 	validateInline,
+	checkLease,
 	signal,
 }: {
 	body: ReadableStream<Uint8Array>;
@@ -229,6 +238,7 @@ async function persistMezzFile({
 	name: (typeof FILES)[number];
 	expectedSha256?: string;
 	validateInline?: (bytes: Buffer) => void;
+	checkLease: () => Promise<void>;
 	signal: AbortSignal;
 }): Promise<Artifact> {
 	if (
@@ -248,28 +258,36 @@ async function persistMezzFile({
 	const parts: { ETag: string; PartNumber: number }[] = [];
 	let uploadId: string | undefined;
 
+	function retryUpload<T>(upload: () => Promise<T>) {
+		return retryDownloadUpload(async () => {
+			await checkLease();
+			return upload();
+		}, signal);
+	}
+
 	async function uploadPart(bytes: Buffer) {
-		uploadId ??= (
-			await client.send(
-				new CreateMultipartUploadCommand({ ...object, ContentType }),
-				options,
-			)
-		).UploadId;
-		if (!uploadId) throw new Error("DownloadMultipartIdentityMissing");
-		const PartNumber = parts.length + 1;
-		const { ETag } = await retryDownloadUpload(
-			() =>
-				client.send(
-					new UploadPartCommand({
-						...object,
-						UploadId: uploadId,
-						PartNumber,
-						Body: bytes,
-						ContentLength: bytes.length,
-					}),
+		if (!uploadId) {
+			await checkLease();
+			uploadId = (
+				await client.send(
+					new CreateMultipartUploadCommand({ ...object, ContentType }),
 					options,
-				),
-			signal,
+				)
+			).UploadId;
+			if (!uploadId) throw new Error("DownloadMultipartIdentityMissing");
+		}
+		const PartNumber = parts.length + 1;
+		const { ETag } = await retryUpload(() =>
+			client.send(
+				new UploadPartCommand({
+					...object,
+					UploadId: uploadId,
+					PartNumber,
+					Body: bytes,
+					ContentLength: bytes.length,
+				}),
+				options,
+			),
 		);
 		if (!ETag) throw new Error("DownloadPartReceiptMissing");
 		parts.push({ ETag, PartNumber });
@@ -315,6 +333,7 @@ async function persistMezzFile({
 		validateInline?.(bytes);
 		if (isVideo || uploadId) {
 			await uploadPart(bytes);
+			await checkLease();
 			const completed = await client.send(
 				new CompleteMultipartUploadCommand({
 					...object,
@@ -326,18 +345,16 @@ async function persistMezzFile({
 			versionId = completed.VersionId;
 			uploadId = undefined;
 		} else {
-			const uploaded = await retryDownloadUpload(
-				() =>
-					client.send(
-						new PutObjectCommand({
-							...object,
-							Body: bytes,
-							ContentLength: size,
-							ContentType,
-						}),
-						options,
-					),
-				signal,
+			const uploaded = await retryUpload(() =>
+				client.send(
+					new PutObjectCommand({
+						...object,
+						Body: bytes,
+						ContentLength: size,
+						ContentType,
+					}),
+					options,
+				),
 			);
 			versionId = uploaded.VersionId;
 		}
@@ -361,12 +378,31 @@ async function persistMezzFile({
 	return artifact;
 }
 
-async function persistMezz(source: Prepared, origin: OriginClient) {
+async function persistMezz(
+	database: Database,
+	claimed: Claimed,
+	origin: OriginClient,
+) {
 	if (!origin.streamSourceMezz) throw new Error("OriginMezzStreamUnavailable");
+	const { source } = claimed;
+	const transfer = new AbortController();
 	const signal = AbortSignal.any([
+		transfer.signal,
 		AbortSignal.timeout(DOWNLOAD_TRANSFER_MAX_MS),
 		...(origin.signal ? [origin.signal] : []),
 	]);
+	const condition = leaseCondition(claimed);
+	async function checkLease() {
+		signal.throwIfAborted();
+		const [active] = await database
+			.select({ videoId: sourceObject.videoId })
+			.from(sourceObject)
+			.where(condition)
+			.limit(1);
+		if (!active) transfer.abort(new DurableMezzLeaseLost());
+		signal.throwIfAborted();
+	}
+
 	const files: Receipt["files"] = {} as Receipt["files"];
 	let snapshot: string | null = null;
 	let indexSha256: string | undefined;
@@ -423,6 +459,7 @@ async function persistMezz(source: Prepared, origin: OriginClient) {
 						: name === "mezz.source-bind.json"
 							? (bytes) => validateMezzBinding(bytes, source, false)
 							: undefined,
+				checkLease,
 				signal,
 			});
 		} finally {
@@ -467,7 +504,11 @@ export function createDurableMezzSweep(
 				if (claimed) {
 					const { source, retry } = claimed;
 					try {
-						await finish(database, claimed, await persistMezz(source, origin));
+						await finish(
+							database,
+							claimed,
+							await persistMezz(database, claimed, origin),
+						);
 						routeFailures = 0;
 					} catch (error) {
 						if (error instanceof OriginMezzBackoff) {

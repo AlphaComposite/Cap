@@ -78,11 +78,31 @@ function database(
 	rows: ReturnType<typeof row>[],
 	onReceipt?: (source: ReturnType<typeof row>) => void,
 ) {
+	function matchesLease(
+		source: ReturnType<typeof row>,
+		query: ReturnType<typeof dialect.sqlToQuery>,
+	) {
+		const [id, sourceSha, a1Digest, leaseToken] = query.params;
+		expect(query.sql).toContain("'$.leaseToken'");
+		expect(query.sql).toContain("'$.leaseUntilMs'");
+		return (
+			source.videoId === id &&
+			source.sha256 === sourceSha &&
+			source.a1Digest === a1Digest &&
+			source.durableMezz?.leaseToken === leaseToken &&
+			Number(source.durableMezz?.leaseUntilMs) > Date.now()
+		);
+	}
+
 	const select = vi.fn(() => ({
 		from: () => ({
 			where: (condition: SQL) => {
 				const query = dialect.sqlToQuery(condition);
 				return {
+					limit: async (count: number) =>
+						rows
+							.filter((source) => matchesLease(source, query))
+							.slice(0, count),
 					orderBy: () => ({
 						limit: async (count: number) =>
 							rows
@@ -107,20 +127,13 @@ function database(
 		set: (value: { durableMezz: Record<string, unknown> }) => ({
 			where: async (condition: SQL) => {
 				const query = dialect.sqlToQuery(condition);
-				const [id, sourceSha, a1Digest, leaseToken] = query.params;
+				const [id] = query.params;
 				const source = rows.find((item) => item.videoId === id);
-				if (!source) return;
-				if (query.params.length > 1) {
-					expect(query.sql).toContain("'$.leaseToken'");
-					expect(query.sql).toContain("'$.leaseUntilMs'");
-					if (
-						source.sha256 !== sourceSha ||
-						source.a1Digest !== a1Digest ||
-						source.durableMezz?.leaseToken !== leaseToken ||
-						Number(source.durableMezz?.leaseUntilMs) <= Date.now()
-					)
-						return;
-				}
+				if (
+					!source ||
+					(query.params.length > 1 && !matchesLease(source, query))
+				)
+					return;
 				source.durableMezz = value.durableMezz;
 				if (value.durableMezz.validation === "verified") onReceipt?.(source);
 			},
@@ -800,6 +813,47 @@ describe("durable mezz worker", () => {
 			"cap-durable-mezz-failed",
 			source.videoId,
 			"DownloadChecksumMismatch",
+		);
+	});
+
+	it("aborts multipart once the row lease is replaced during an accepted part", async () => {
+		const bytes = Buffer.alloc(partSize + 1, 17);
+		const source = row();
+		source.a1Digest = sha(bytes);
+		const replacementLease = {
+			sha256: source.sha256,
+			a1Digest: source.a1Digest,
+			leaseToken: "separate-worker-lease",
+			leaseUntilMs: stamp + 120_000,
+		};
+		const onReceipt = vi.fn();
+		const { db } = database([source], onReceipt);
+		const origin = fixtureOrigin(({ name }) =>
+			name === "mezz.mp4"
+				? { size: bytes.length, body: streamBytes(bytes) }
+				: undefined,
+		);
+		const store = storage({
+			onPart: ({ input }) => {
+				if (input.PartNumber === 1) source.durableMezz = replacementLease;
+			},
+		});
+		await sweep(db, origin)();
+
+		expect(onReceipt).not.toHaveBeenCalled();
+		expect(source.durableMezz).toEqual(replacementLease);
+		expect(
+			store.send.mock.calls.map(([command]) => command?.constructor.name),
+		).toEqual([
+			"CreateMultipartUploadCommand",
+			"UploadPartCommand",
+			"AbortMultipartUploadCommand",
+		]);
+		expect(store.uploads.size).toBe(0);
+		expect(store.objects.size).toBe(0);
+		expect(origin.streamSourceMezz).toHaveBeenCalledOnce();
+		expect(origin.streamSourceMezz.mock.calls[0]?.[0].signal?.aborted).toBe(
+			true,
 		);
 	});
 
