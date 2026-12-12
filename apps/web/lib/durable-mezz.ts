@@ -1,11 +1,21 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import {
+	AbortMultipartUploadCommand,
+	CompleteMultipartUploadCommand,
+	CreateMultipartUploadCommand,
+	PutObjectCommand,
+	UploadPartCommand,
+} from "@aws-sdk/client-s3";
 import type { db } from "@cap/database";
+import { serverEnv } from "@cap/env";
 import { and, asc, eq, gt, isNotNull, sql } from "drizzle-orm";
+import { runtimeS3Client } from "@/lib/instant-finish-source-relocate";
 import {
 	DOWNLOAD_TRANSFER_MAX_MS,
-	DownloadScratchSpaceLow,
-	persistVerifiedArtifact,
-	requireDownloadScratchSpace,
+	type DownloadReceipt,
+	PART_BYTES,
+	retryDownloadUpload,
+	verifyArtifactReadback,
 } from "@/lib/revision-download-artifact";
 import { downloadFailureClass } from "@/lib/revision-download-job";
 import type { OriginClient } from "@/lib/revision-publication-origin";
@@ -32,7 +42,10 @@ type Candidate = Pick<
 	"videoId" | "liveKey" | "sha256" | "a1Digest" | "durableMezz"
 >;
 type Prepared = Candidate & { a1Digest: string };
-type Artifact = Awaited<ReturnType<typeof persistVerifiedArtifact>>;
+type Artifact = Pick<
+	DownloadReceipt,
+	"bucket" | "key" | "versionId" | "sha256" | "size"
+>;
 type Receipt = {
 	validation: "verified";
 	sha256: string;
@@ -201,6 +214,153 @@ async function finish(
 		);
 }
 
+async function persistMezzFile({
+	body,
+	size,
+	key,
+	name,
+	expectedSha256,
+	validateInline,
+	signal,
+}: {
+	body: ReadableStream<Uint8Array>;
+	size: number;
+	key: string;
+	name: (typeof FILES)[number];
+	expectedSha256?: string;
+	validateInline?: (bytes: Buffer) => void;
+	signal: AbortSignal;
+}): Promise<Artifact> {
+	if (
+		!Number.isSafeInteger(size) ||
+		size <= 0 ||
+		size > PART_BYTES * 10_000 ||
+		(validateInline && size > PART_BYTES)
+	)
+		throw new Error("DownloadLengthMismatch");
+	const client = runtimeS3Client();
+	const bucket = serverEnv().CAP_AWS_BUCKET;
+	const object = { Bucket: bucket, Key: key };
+	const isVideo = name === "mezz.mp4";
+	const ContentType = isVideo ? "video/mp4" : "application/json";
+	const options = { abortSignal: signal };
+	const part = Buffer.alloc(Math.min(size, PART_BYTES));
+	const parts: { ETag: string; PartNumber: number }[] = [];
+	let uploadId: string | undefined;
+
+	async function uploadPart(bytes: Buffer) {
+		uploadId ??= (
+			await client.send(
+				new CreateMultipartUploadCommand({ ...object, ContentType }),
+				options,
+			)
+		).UploadId;
+		if (!uploadId) throw new Error("DownloadMultipartIdentityMissing");
+		const PartNumber = parts.length + 1;
+		const { ETag } = await retryDownloadUpload(
+			() =>
+				client.send(
+					new UploadPartCommand({
+						...object,
+						UploadId: uploadId,
+						PartNumber,
+						Body: bytes,
+						ContentLength: bytes.length,
+					}),
+					options,
+				),
+			signal,
+		);
+		if (!ETag) throw new Error("DownloadPartReceiptMissing");
+		parts.push({ ETag, PartNumber });
+	}
+
+	const reader = body.getReader();
+	const cancelOrigin = () => {
+		void reader.cancel(signal.reason).catch(() => {});
+	};
+	signal.addEventListener("abort", cancelOrigin, { once: true });
+	let versionId: string | undefined;
+	let sha256: string;
+	try {
+		const hash = createHash("sha256");
+		let remaining = size;
+		let used = 0;
+		for (;;) {
+			signal.throwIfAborted();
+			const { done, value } = await reader.read();
+			signal.throwIfAborted();
+			if (done) break;
+			if (value.byteLength > remaining)
+				throw new Error("DownloadLengthMismatch");
+			hash.update(value);
+			let offset = 0;
+			while (offset < value.byteLength) {
+				const copied = Math.min(part.length - used, value.byteLength - offset);
+				part.set(value.subarray(offset, offset + copied), used);
+				offset += copied;
+				used += copied;
+				remaining -= copied;
+				if (used === part.length && remaining > 0) {
+					await uploadPart(part);
+					used = 0;
+				}
+			}
+		}
+		if (remaining !== 0) throw new Error("DownloadLengthMismatch");
+		sha256 = hash.digest("hex");
+		if (expectedSha256 !== undefined && sha256 !== expectedSha256)
+			throw new Error("DownloadChecksumMismatch");
+		const bytes = part.subarray(0, used);
+		validateInline?.(bytes);
+		if (isVideo || uploadId) {
+			await uploadPart(bytes);
+			const completed = await client.send(
+				new CompleteMultipartUploadCommand({
+					...object,
+					UploadId: uploadId,
+					MultipartUpload: { Parts: parts },
+				}),
+				options,
+			);
+			versionId = completed.VersionId;
+			uploadId = undefined;
+		} else {
+			const uploaded = await retryDownloadUpload(
+				() =>
+					client.send(
+						new PutObjectCommand({
+							...object,
+							Body: bytes,
+							ContentLength: size,
+							ContentType,
+						}),
+						options,
+					),
+				signal,
+			);
+			versionId = uploaded.VersionId;
+		}
+	} finally {
+		signal.removeEventListener("abort", cancelOrigin);
+		await reader.cancel().catch(() => {});
+		reader.releaseLock();
+		if (uploadId)
+			await client
+				.send(
+					new AbortMultipartUploadCommand({ ...object, UploadId: uploadId }),
+					{ abortSignal: AbortSignal.timeout(10_000) },
+				)
+				.catch(() => {});
+	}
+	if (!versionId || versionId === "null")
+		throw new Error("DownloadVersionMissing");
+	const artifact = { bucket, key, versionId, sha256, size };
+	await verifyArtifactReadback(client, artifact, signal);
+	signal.throwIfAborted();
+	return artifact;
+}
+
 async function persistMezz(source: Prepared, origin: OriginClient) {
 	if (!origin.streamSourceMezz) throw new Error("OriginMezzStreamUnavailable");
 	const signal = AbortSignal.any([
@@ -244,12 +404,11 @@ async function persistMezz(source: Prepared, origin: OriginClient) {
 			if (!SHA.test(received) || (snapshot && snapshot !== received))
 				throw new Error("OriginMezzSnapshotMismatch");
 			snapshot = received;
-			files[name] = await persistVerifiedArtifact({
+			files[name] = await persistMezzFile({
 				body,
 				size: Number(response.headers.get("content-length")),
 				key: keyFor(source, name),
-				contentType: name === "mezz.mp4" ? "video/mp4" : "application/json",
-				spoolMultipart: true,
+				name,
 				expectedSha256:
 					name === "mezz.mp4"
 						? source.a1Digest
@@ -288,7 +447,6 @@ export function createDurableMezzSweep(
 
 	async function drain() {
 		if (Date.now() < originNotBeforeMs) return;
-		await requireDownloadScratchSpace();
 		const candidates = await database
 			.select(projection)
 			.from(sourceObject)
@@ -324,10 +482,6 @@ export function createDurableMezzSweep(
 							await finish(database, claimed, retry);
 							return;
 						}
-						if (error instanceof DownloadScratchSpaceLow) {
-							await finish(database, claimed, retry);
-							return;
-						}
 						const reason = downloadFailureClass(error);
 						const missing = reason === "OriginMezzUnavailable";
 						if (missing) routeFailures = 0;
@@ -351,11 +505,10 @@ export function createDurableMezzSweep(
 	return () => {
 		inFlight ??= drain()
 			.catch((error: unknown) => {
-				if (!(error instanceof DownloadScratchSpaceLow))
-					console.error(
-						"cap-durable-mezz-sweep-failed",
-						downloadFailureClass(error),
-					);
+				console.error(
+					"cap-durable-mezz-sweep-failed",
+					downloadFailureClass(error),
+				);
 			})
 			.finally(() => {
 				inFlight = undefined;

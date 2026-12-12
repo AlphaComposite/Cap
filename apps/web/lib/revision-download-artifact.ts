@@ -45,40 +45,14 @@ export type DownloadIdentity = Pick<
 >;
 export const DOWNLOAD_TRANSFER_MS = 10 * 60 * 1000;
 export const DOWNLOAD_TRANSFER_MAX_MS = 2 * 60 * 60 * 1000;
-const PART_BYTES = 8 * 1024 * 1024;
+export const PART_BYTES = 8 * 1024 * 1024;
 // ponytail: Spool ceiling is available space minus 10 GiB for MySQL and the origin cache.
 const DOWNLOAD_SCRATCH_RESERVE_BYTES = 10 * 1024 ** 3;
-let reservedDownloadScratchBytes = 0;
-let downloadScratchWriteCount = 0;
 const SHA = /^[a-f0-9]{64}$/;
 const NAMESPACE = /^[a-f0-9]{64}(\/[a-f0-9]{64}){3}$/;
 
-export class DownloadScratchSpaceLow extends Error {
+class DownloadScratchSpaceLow extends Error {
 	override name = "DownloadScratchSpaceLow";
-}
-
-async function reserveDownloadScratchSpace(
-	size: number,
-	signal?: AbortSignal,
-): Promise<void> {
-	for (;;) {
-		const writeCount = downloadScratchWriteCount;
-		const { bavail, bsize } = await statfs(tmpdir());
-		signal?.throwIfAborted();
-		// A completed write may have released its reservation after statfs sampled free space.
-		if (writeCount !== downloadScratchWriteCount) continue;
-		if (
-			bavail * bsize <
-			DOWNLOAD_SCRATCH_RESERVE_BYTES + size + reservedDownloadScratchBytes
-		)
-			throw new DownloadScratchSpaceLow("Insufficient space for MP4 spool");
-		reservedDownloadScratchBytes += size;
-		return;
-	}
-}
-
-export function requireDownloadScratchSpace(): Promise<void> {
-	return reserveDownloadScratchSpace(0);
 }
 
 export function downloadTransferMs(durationSeconds: unknown): number {
@@ -124,7 +98,7 @@ function transientDownloadError(error: unknown, depth = 0): boolean {
 	);
 }
 
-async function retryDownloadUpload<T>(
+export async function retryDownloadUpload<T>(
 	operation: () => Promise<T>,
 	signal: AbortSignal,
 ): Promise<T> {
@@ -223,22 +197,180 @@ export async function persistRevisionDownload(input: {
 		) {
 			throw new Error("DownloadIdentityMismatch");
 		}
+		const client = input.client ?? runtimeS3Client();
+		const bucket = input.bucket ?? serverEnv().CAP_AWS_BUCKET;
 		const key = `${input.identity.ownerId}/${input.identity.videoId}/private/edited/${input.identity.revisionId}/${input.identity.generation}/${randomUUID()}${input.artifactName ? ".artifact" : ".mp4"}`;
+		const reader = body.getReader();
+		const cancelOrigin = () => {
+			void reader.cancel(input.signal.reason).catch(() => {});
+		};
+		input.signal.addEventListener("abort", cancelOrigin, { once: true });
+		const hash = createHash("sha256");
+		let count = 0;
+		let ended = false;
+		const chunks = async function* () {
+			for (;;) {
+				input.signal.throwIfAborted();
+				const { done, value } = await reader.read();
+				input.signal.throwIfAborted();
+				if (done) break;
+				count += value.byteLength;
+				if (count > size) throw new Error("DownloadLengthMismatch");
+				hash.update(value);
+				yield value;
+			}
+			if (count !== size) throw new Error("DownloadLengthMismatch");
+			ended = true;
+		};
+		let spoolDir: string | undefined;
+		let spool: FileHandle | undefined;
+		let uploadId: string | undefined;
+		let versionId: string | undefined;
+		const parts: { ETag: string; PartNumber: number }[] = [];
+		const options = { abortSignal: input.signal };
+		try {
+			if (size <= PART_BYTES) {
+				const buffered: Uint8Array[] = [];
+				for await (const value of chunks()) buffered.push(value);
+				const bytes = Buffer.concat(buffered, count);
+				const uploaded = await retryDownloadUpload(
+					() =>
+						client.send(
+							new PutObjectCommand({
+								Bucket: bucket,
+								Key: key,
+								Body: bytes,
+								ContentLength: size,
+								ContentType: input.artifactName
+									? "application/octet-stream"
+									: "video/mp4",
+							}),
+							options,
+						),
+					input.signal,
+				);
+				if (!ended) throw new Error("DownloadUploadIncomplete");
+				versionId = uploaded.VersionId;
+			} else {
+				if (!input.artifactName) {
+					const scratchDir = tmpdir();
+					const { bavail, bsize } = await statfs(scratchDir);
+					input.signal.throwIfAborted();
+					if (bavail * bsize < size + DOWNLOAD_SCRATCH_RESERVE_BYTES)
+						throw new DownloadScratchSpaceLow(
+							"Insufficient space for MP4 spool",
+						);
+					spoolDir = await mkdtemp(join(scratchDir, "cap-download-"));
+					const path = join(spoolDir, "download");
+					spool = await open(path, "wx+", 0o600);
+					await unlink(path);
+					await writeFile(spool, chunks(), { signal: input.signal });
+				}
+				const created = await client.send(
+					new CreateMultipartUploadCommand({
+						Bucket: bucket,
+						Key: key,
+						ContentType: input.artifactName
+							? "application/octet-stream"
+							: "video/mp4",
+					}),
+					options,
+				);
+				uploadId = created.UploadId;
+				if (!uploadId) throw new Error("DownloadMultipartIdentityMissing");
+				let part = Buffer.alloc(PART_BYTES);
+				let used = 0;
+				let remaining = size;
+				const source: AsyncIterable<Uint8Array> = spool
+					? spool.createReadStream({ start: 0, signal: input.signal })
+					: chunks();
+				for await (const value of source) {
+					if (value.byteLength > remaining)
+						throw new Error("DownloadLengthMismatch");
+					let offset = 0;
+					while (offset < value.byteLength) {
+						const copied = Math.min(
+							part.length - used,
+							value.byteLength - offset,
+						);
+						part.set(value.subarray(offset, offset + copied), used);
+						used += copied;
+						offset += copied;
+						remaining -= copied;
+						if (used === part.length && uploadId) {
+							const PartNumber = parts.length + 1;
+							const uploaded = await retryDownloadUpload(
+								() =>
+									client.send(
+										new UploadPartCommand({
+											Bucket: bucket,
+											Key: key,
+											UploadId: uploadId,
+											PartNumber,
+											Body: part,
+											ContentLength: used,
+										}),
+										options,
+									),
+								input.signal,
+							);
+							if (!uploaded.ETag) throw new Error("DownloadPartReceiptMissing");
+							parts.push({ ETag: uploaded.ETag, PartNumber });
+							used = 0;
+							part = Buffer.alloc(Math.min(PART_BYTES, remaining));
+						}
+					}
+				}
+				if (remaining !== 0) throw new Error("DownloadLengthMismatch");
+				const completed = await client.send(
+					new CompleteMultipartUploadCommand({
+						Bucket: bucket,
+						Key: key,
+						UploadId: uploadId,
+						MultipartUpload: { Parts: parts },
+					}),
+					options,
+				);
+				versionId = completed.VersionId;
+				uploadId = undefined;
+			}
+		} finally {
+			input.signal.removeEventListener("abort", cancelOrigin);
+			await reader.cancel().catch(() => {});
+			reader.releaseLock();
+			await spool?.close().catch(() => {});
+			if (spoolDir)
+				await rm(spoolDir, { recursive: true, force: true }).catch(() => {});
+			if (uploadId) {
+				await client
+					.send(
+						new AbortMultipartUploadCommand({
+							Bucket: bucket,
+							Key: key,
+							UploadId: uploadId,
+						}),
+						{ abortSignal: AbortSignal.timeout(10_000) },
+					)
+					.catch(() => {});
+			}
+		}
+		if (!versionId || versionId === "null")
+			throw new Error("DownloadVersionMissing");
+		const sha256 = hash.digest("hex");
+		await verifyArtifactReadback(
+			client,
+			{ bucket, key, versionId, size, sha256 },
+			input.signal,
+		);
+		input.signal.throwIfAborted();
 		const receipt: DownloadReceipt = {
 			...input.identity,
 			namespace,
-			...(await persistVerifiedArtifact({
-				body,
-				size,
-				key,
-				contentType: input.artifactName
-					? "application/octet-stream"
-					: "video/mp4",
-				spoolMultipart: !input.artifactName,
-				signal: input.signal,
-				client: input.client,
-				bucket: input.bucket,
-			})),
+			bucket,
+			key,
+			versionId,
+			sha256,
+			size,
 			validation: "verified",
 		};
 		if (input.includeHls)
@@ -249,190 +381,20 @@ export async function persistRevisionDownload(input: {
 	}
 }
 
-export async function persistVerifiedArtifact(input: {
-	body: ReadableStream<Uint8Array>;
-	size: number;
-	key: string;
-	contentType: string;
-	spoolMultipart: boolean;
-	expectedSha256?: string;
-	validateInline?: (bytes: Buffer) => void;
-	signal: AbortSignal;
-	client?: S3Client;
-	bucket?: string;
-}): Promise<
-	Pick<DownloadReceipt, "bucket" | "key" | "versionId" | "sha256" | "size">
-> {
-	const { body, key, size } = input;
-	if (
-		!Number.isSafeInteger(size) ||
-		size <= 0 ||
-		size > PART_BYTES * 10000 ||
-		(input.validateInline && size > PART_BYTES)
-	)
-		throw new Error("DownloadLengthMismatch");
-	const client = input.client ?? runtimeS3Client();
-	const bucket = input.bucket ?? serverEnv().CAP_AWS_BUCKET;
-	const reader = body.getReader();
-	const cancelOrigin = () => {
-		void reader.cancel(input.signal.reason).catch(() => {});
-	};
-	input.signal.addEventListener("abort", cancelOrigin, { once: true });
-	const hash = createHash("sha256");
-	let count = 0;
-	let sha256: string | undefined;
-	let reserved = 0;
-	const chunks = async function* () {
-		for (;;) {
-			input.signal.throwIfAborted();
-			const { done, value } = await reader.read();
-			input.signal.throwIfAborted();
-			if (done) break;
-			count += value.byteLength;
-			if (count > size) throw new Error("DownloadLengthMismatch");
-			hash.update(value);
-			yield value;
-			if (reserved && value.byteLength) {
-				reserved -= value.byteLength;
-				reservedDownloadScratchBytes -= value.byteLength;
-				downloadScratchWriteCount++;
-			}
-		}
-		if (count !== size) throw new Error("DownloadLengthMismatch");
-		sha256 = hash.digest("hex");
-		if (input.expectedSha256 !== undefined && sha256 !== input.expectedSha256)
-			throw new Error("DownloadChecksumMismatch");
-	};
-	let spoolDir: string | undefined;
-	let spool: FileHandle | undefined;
-	let uploadId: string | undefined;
-	let versionId: string | undefined;
-	const parts: { ETag: string; PartNumber: number }[] = [];
-	const options = { abortSignal: input.signal };
-	try {
-		if (size <= PART_BYTES) {
-			const buffered: Uint8Array[] = [];
-			for await (const value of chunks()) buffered.push(value);
-			const bytes = Buffer.concat(buffered, count);
-			input.validateInline?.(bytes);
-			const uploaded = await retryDownloadUpload(
-				() =>
-					client.send(
-						new PutObjectCommand({
-							Bucket: bucket,
-							Key: key,
-							Body: bytes,
-							ContentLength: size,
-							ContentType: input.contentType,
-						}),
-						options,
-					),
-				input.signal,
-			);
-			versionId = uploaded.VersionId;
-		} else {
-			if (input.spoolMultipart) {
-				await reserveDownloadScratchSpace(size, input.signal);
-				reserved = size;
-				spoolDir = await mkdtemp(join(tmpdir(), "cap-download-"));
-				const path = join(spoolDir, "download");
-				spool = await open(path, "wx+", 0o600);
-				await unlink(path);
-				await writeFile(spool, chunks(), { signal: input.signal });
-			}
-			const created = await client.send(
-				new CreateMultipartUploadCommand({
-					Bucket: bucket,
-					Key: key,
-					ContentType: input.contentType,
-				}),
-				options,
-			);
-			uploadId = created.UploadId;
-			if (!uploadId) throw new Error("DownloadMultipartIdentityMissing");
-			let part = Buffer.alloc(PART_BYTES);
-			let used = 0;
-			let remaining = size;
-			const source: AsyncIterable<Uint8Array> = spool
-				? spool.createReadStream({ start: 0, signal: input.signal })
-				: chunks();
-			for await (const value of source) {
-				if (value.byteLength > remaining)
-					throw new Error("DownloadLengthMismatch");
-				let offset = 0;
-				while (offset < value.byteLength) {
-					const copied = Math.min(
-						part.length - used,
-						value.byteLength - offset,
-					);
-					part.set(value.subarray(offset, offset + copied), used);
-					used += copied;
-					offset += copied;
-					remaining -= copied;
-					if (used === part.length && uploadId) {
-						const PartNumber = parts.length + 1;
-						const uploaded = await retryDownloadUpload(
-							() =>
-								client.send(
-									new UploadPartCommand({
-										Bucket: bucket,
-										Key: key,
-										UploadId: uploadId,
-										PartNumber,
-										Body: part,
-										ContentLength: used,
-									}),
-									options,
-								),
-							input.signal,
-						);
-						if (!uploaded.ETag) throw new Error("DownloadPartReceiptMissing");
-						parts.push({ ETag: uploaded.ETag, PartNumber });
-						used = 0;
-						part = Buffer.alloc(Math.min(PART_BYTES, remaining));
-					}
-				}
-			}
-			if (remaining !== 0) throw new Error("DownloadLengthMismatch");
-			const completed = await client.send(
-				new CompleteMultipartUploadCommand({
-					Bucket: bucket,
-					Key: key,
-					UploadId: uploadId,
-					MultipartUpload: { Parts: parts },
-				}),
-				options,
-			);
-			versionId = completed.VersionId;
-			uploadId = undefined;
-		}
-	} finally {
-		input.signal.removeEventListener("abort", cancelOrigin);
-		await reader.cancel().catch(() => {});
-		reader.releaseLock();
-		await spool?.close().catch(() => {});
-		if (spoolDir)
-			await rm(spoolDir, { recursive: true, force: true }).catch(() => {});
-		reservedDownloadScratchBytes -= reserved;
-		if (uploadId) {
-			await client
-				.send(
-					new AbortMultipartUploadCommand({
-						Bucket: bucket,
-						Key: key,
-						UploadId: uploadId,
-					}),
-					{ abortSignal: AbortSignal.timeout(10_000) },
-				)
-				.catch(() => {});
-		}
-	}
-	if (!versionId || versionId === "null")
-		throw new Error("DownloadVersionMissing");
-	if (!sha256) throw new Error("DownloadUploadIncomplete");
+export async function verifyArtifactReadback(
+	client: S3Client,
+	{
+		bucket,
+		key,
+		versionId,
+		size,
+		sha256,
+	}: Pick<DownloadReceipt, "bucket" | "key" | "versionId" | "size" | "sha256">,
+	signal: AbortSignal,
+): Promise<void> {
 	const readback = await client.send(
 		new GetObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId }),
-		options,
+		{ abortSignal: signal },
 	);
 	try {
 		if (
@@ -443,11 +405,11 @@ export async function persistVerifiedArtifact(input: {
 			readback.ContentRange
 		)
 			throw new Error("DownloadReadbackIdentityMismatch");
-		addAbortSignal(input.signal, readback.Body as Readable);
+		addAbortSignal(signal, readback.Body as Readable);
 		const independent = createHash("sha256");
 		let readBytes = 0;
 		for await (const chunk of readback.Body as AsyncIterable<Uint8Array>) {
-			input.signal.throwIfAborted();
+			signal.throwIfAborted();
 			readBytes += chunk.byteLength;
 			if (readBytes > size) throw new Error("DownloadReadbackLengthMismatch");
 			independent.update(chunk);
@@ -457,8 +419,6 @@ export async function persistVerifiedArtifact(input: {
 	} finally {
 		(readback.Body as { destroy?: () => void } | undefined)?.destroy?.();
 	}
-	input.signal.throwIfAborted();
-	return { bucket, key, versionId, sha256, size };
 }
 
 export function hlsSnapshot(value: unknown): HlsSnapshot {

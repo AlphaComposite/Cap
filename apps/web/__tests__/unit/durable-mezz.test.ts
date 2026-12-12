@@ -1,11 +1,20 @@
 import { createHash } from "node:crypto";
-import { statfs } from "node:fs/promises";
+import {
+	type FileHandle,
+	mkdtemp,
+	open,
+	statfs,
+	writeFile,
+} from "node:fs/promises";
 import { Readable } from "node:stream";
 import {
+	AbortMultipartUploadCommand,
+	CompleteMultipartUploadCommand,
 	CreateMultipartUploadCommand,
 	GetObjectCommand,
 	PutObjectCommand,
 	type S3Client,
+	UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import type { SQL } from "drizzle-orm";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
@@ -19,10 +28,16 @@ vi.mock("@cap/env", () => ({
 	serverEnv: () => ({ CAP_AWS_BUCKET: "fixture" }),
 	buildEnv: {},
 }));
-vi.mock("node:fs/promises", async (original) => ({
-	...(await original<typeof import("node:fs/promises")>()),
-	statfs: vi.fn(),
-}));
+vi.mock("node:fs/promises", async (original) => {
+	const fs = await original<typeof import("node:fs/promises")>();
+	return {
+		...fs,
+		mkdtemp: vi.fn(fs.mkdtemp),
+		open: vi.fn(fs.open),
+		statfs: vi.fn(),
+		writeFile: vi.fn(fs.writeFile),
+	};
+});
 const { runtimeS3Client } = vi.hoisted(() => ({ runtimeS3Client: vi.fn() }));
 vi.mock("@/lib/instant-finish-source-relocate", () => ({ runtimeS3Client }));
 
@@ -38,6 +53,9 @@ const mp4 = Buffer.from("exact A1 bytes");
 const changed = Buffer.from("replacement A1 bytes");
 const keyframes = Buffer.from('[{"index":0,"pts":0}]');
 const stamp = 1_800_000_000_000;
+const MiB = 1024 ** 2;
+const partSize = 8 * MiB;
+const reserve = 10 * 1024 ** 3;
 const dialect = new MySqlDialect();
 const workerModule = "../../lib/durable-mezz";
 let worker: typeof import("@/lib/durable-mezz");
@@ -129,6 +147,7 @@ function fixtureOrigin(
 				status?: number;
 				snapshot?: string;
 				bytes?: Buffer;
+				body?: ReadableStream<Uint8Array>;
 				size?: number;
 				routeMissing?: boolean;
 				retryAfter?: string;
@@ -167,7 +186,7 @@ function fixtureOrigin(
 						? { "Retry-After": override.retryAfter }
 						: {}),
 				}),
-				body: new Response(new Uint8Array(bytes)).body,
+				body: override?.body ?? new Response(new Uint8Array(bytes)).body,
 			};
 		},
 	);
@@ -183,21 +202,64 @@ function storage(
 	options: {
 		failure?: "version" | "checksum" | "write";
 		onRead?: (key: string) => void | Promise<void>;
+		onCreate?: () => void | Promise<void>;
+		onPart?: (command: UploadPartCommand) => void | Promise<void>;
 	} = {},
 ) {
 	const objects = new Map<string, { bytes: Buffer; key: string }>();
+	const uploads = new Map<string, Map<number, Buffer>>();
 	const completedReads: string[] = [];
-	const send = vi.fn(async (command: PutObjectCommand | GetObjectCommand) => {
-		if (command instanceof PutObjectCommand) {
+	let nextUpload = 0;
+	const send = vi.fn(async (command: unknown) => {
+		if (command instanceof CreateMultipartUploadCommand) {
+			if (options.failure === "write") throw new Error("S3 write failed");
+			await options.onCreate?.();
+			const UploadId = `upload-${++nextUpload}`;
+			uploads.set(UploadId, new Map());
+			return { UploadId };
+		}
+		if (command instanceof UploadPartCommand) {
+			await options.onPart?.(command);
+			const { UploadId = "", PartNumber = 0, Body } = command.input;
+			const parts = uploads.get(UploadId);
+			if (!parts) throw new Error("missing multipart upload");
+			parts.set(PartNumber, Buffer.from(Body as Uint8Array));
+			return { ETag: `part-${PartNumber}` };
+		}
+		if (command instanceof AbortMultipartUploadCommand) {
+			uploads.delete(command.input.UploadId ?? "");
+			return {};
+		}
+		if (
+			command instanceof PutObjectCommand ||
+			command instanceof CompleteMultipartUploadCommand
+		) {
 			if (options.failure === "write") throw new Error("S3 write failed");
 			const versionId = `version-${objects.size + 1}`;
+			let bytes: Buffer;
+			if (command instanceof CompleteMultipartUploadCommand) {
+				const { UploadId = "", MultipartUpload } = command.input;
+				const parts = uploads.get(UploadId);
+				if (!parts) throw new Error("missing multipart upload");
+				expect(MultipartUpload?.Parts).toEqual(
+					Array.from(parts.keys(), (PartNumber) => ({
+						ETag: `part-${PartNumber}`,
+						PartNumber,
+					})),
+				);
+				bytes = Buffer.concat([...parts.values()]);
+				uploads.delete(UploadId);
+			} else {
+				bytes = Buffer.from(command.input.Body as Uint8Array);
+			}
 			objects.set(versionId, {
-				bytes: Buffer.from(command.input.Body as Uint8Array),
+				bytes,
 				key: command.input.Key ?? "",
 			});
 			return { VersionId: versionId };
 		}
-		expect(command).toBeInstanceOf(GetObjectCommand);
+		if (!(command instanceof GetObjectCommand))
+			throw new Error("unexpected storage command");
 		const versionId = command.input.VersionId ?? "";
 		const item = objects.get(versionId);
 		if (!item) throw new Error("missing pinned version");
@@ -219,12 +281,77 @@ function storage(
 			),
 		};
 	});
-	runtimeS3Client.mockReturnValue({ send } as unknown as S3Client);
-	return { completedReads, objects, send };
+	const client = { send } as unknown as S3Client;
+	runtimeS3Client.mockReturnValue(client);
+	return { client, completedReads, objects, send, uploads };
 }
 
 function sweep(db: ReturnType<typeof database>["db"], origin: OriginClient) {
 	return worker.createDurableMezzSweep(db, origin);
+}
+
+function streamBytes(
+	bytes: Buffer,
+	chunkSize = 64 * 1024,
+	beforeRead?: (offset: number, length: number) => void,
+) {
+	let offset = 0;
+	return new ReadableStream<Uint8Array>(
+		{
+			pull(controller) {
+				const chunk = bytes.subarray(offset, offset + chunkSize);
+				beforeRead?.(offset, chunk.length);
+				if (chunk.length === 0) {
+					controller.close();
+					return;
+				}
+				offset += chunk.length;
+				controller.enqueue(chunk);
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+}
+
+function persistDownload(bytes: Buffer, client: S3Client) {
+	const identity = {
+		ownerId: "owner1234",
+		videoId: "video1234",
+		revisionId: "revision1234",
+		generation: 1,
+		sourceId: "source1234",
+	};
+	return persistRevisionDownload({
+		identity,
+		origin: {
+			prepareRevision: vi.fn(),
+			selectFrames: vi.fn(),
+			fetchArtifact: vi.fn(),
+			streamDownload: async () => ({
+				status: 200,
+				headers: new Headers({
+					"Content-Length": String(bytes.length),
+					"X-Cap-Video-Id": identity.videoId,
+					"X-Cap-Revision-Id": identity.revisionId,
+					"X-Cap-Source-Id": identity.sourceId,
+					"X-Cap-Generation": String(identity.generation),
+					"X-Cap-Namespace": Array(4).fill("a".repeat(64)).join("/"),
+				}),
+				body: streamBytes(bytes),
+			}),
+		},
+		signal: AbortSignal.timeout(6000),
+		client,
+		bucket: "fixture",
+	});
+}
+
+function gate() {
+	let release!: () => void;
+	const wait = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	return { wait, release };
 }
 
 beforeEach(async () => {
@@ -519,101 +646,270 @@ describe("durable mezz worker", () => {
 		expect(source.durableMezz?.validation).toBe("verified");
 	});
 
-	it("skips the pass when scratch space is below the reserve", async () => {
-		const { db, select } = database([row()]);
-		const origin = fixtureOrigin();
-		vi.mocked(statfs).mockResolvedValueOnce({
-			...(await statfs(".")),
-			bavail: 0,
-		});
-		await sweep(db, origin)();
-		expect(select).not.toHaveBeenCalled();
-		expect(origin.streamSourceMezz).not.toHaveBeenCalled();
-	});
-
-	it("yields the pass when there is space for the reserve but not the spool", async () => {
-		const source = row();
-		const { db } = database([source, row("videofixture02")]);
-		const origin = fixtureOrigin(() => ({ size: 9 * 1024 * 1024 }));
-		const store = storage();
-		const space = await statfs(".");
-		vi.mocked(statfs).mockResolvedValue({
-			...space,
-			bavail: (10 * 1024 ** 3) / space.bsize,
-		});
-		await sweep(db, origin)();
-		expect(origin.streamSourceMezz).toHaveBeenCalledOnce();
-		expect(store.send).not.toHaveBeenCalled();
-		expect(source.durableMezz?.leaseToken).toBeUndefined();
-		expect(source.durableMezz?.files).toBeUndefined();
-		expect(console.error).not.toHaveBeenCalled();
-	});
-
-	it("reserves scratch shared by a revision download and a concurrent mezz sweep", async () => {
-		const bytes = Buffer.alloc(8 * 1024 ** 2 + 1);
+	it("streams a large mezz without TMPDIR files and buffers at most two parts", async () => {
+		const bytes = Buffer.alloc(6 * partSize + 3, "exact A1 bytes");
 		const source = row();
 		source.a1Digest = sha(bytes);
 		const { db } = database([source]);
-		const origin = fixtureOrigin(({ name }) =>
-			name === "mezz.mp4" ? { bytes } : undefined,
-		);
-		const run = sweep(db, origin);
-		vi.mocked(statfs).mockResolvedValue({
-			...(await statfs(".")),
-			bavail: 10 * 1024 ** 3 + 10 * 1024 ** 2,
-			bsize: 1,
+		const chunkSize = 96 * 1024;
+		let produced = 0;
+		let accepted = 0;
+		let peakPending = 0;
+		const partBuffers = new Set<ArrayBufferLike>();
+		const body = streamBytes(bytes, chunkSize, (offset, length) => {
+			produced = offset + length;
+			peakPending = Math.max(peakPending, produced - accepted);
 		});
-		const send = vi.fn(async (command: CreateMultipartUploadCommand) => {
-			expect(command).toBeInstanceOf(CreateMultipartUploadCommand);
-			return {};
+		const store = storage({
+			onPart: async ({ input }) => {
+				const pulledBeforeSend = produced;
+				expect(produced).toBeLessThanOrEqual(accepted + partSize + chunkSize);
+				await Promise.resolve();
+				expect(produced).toBe(pulledBeforeSend);
+				partBuffers.add((input.Body as Buffer).buffer);
+				accepted += input.ContentLength ?? 0;
+			},
 		});
-		const client = { send } as unknown as S3Client;
-		runtimeS3Client.mockReturnValue(client);
-		const identity = {
-			ownerId: "owner1234",
-			videoId: "video1234",
-			revisionId: "revision1234",
-			generation: 1,
-			sourceId: "source1234",
-		};
-		await expect(
-			persistRevisionDownload({
-				identity,
-				origin: {
-					...origin,
-					streamDownload: async () => ({
-						status: 200,
-						headers: new Headers({
-							"Content-Length": String(bytes.length),
-							"X-Cap-Video-Id": identity.videoId,
-							"X-Cap-Revision-Id": identity.revisionId,
-							"X-Cap-Source-Id": identity.sourceId,
-							"X-Cap-Generation": String(identity.generation),
-							"X-Cap-Namespace": Array(4).fill("a".repeat(64)).join("/"),
-						}),
-						body: new ReadableStream<Uint8Array>(
-							{
-								async pull(controller) {
-									await run();
-									controller.enqueue(bytes);
-									controller.close();
-								},
-							},
-							{ highWaterMark: 0 },
-						),
-					}),
-				},
-				signal: new AbortController().signal,
-				client,
-				bucket: "fixture",
-			}),
-		).rejects.toThrow("DownloadMultipartIdentityMissing");
-		expect(origin.streamSourceMezz).toHaveBeenCalledOnce();
-		expect(send).toHaveBeenCalledOnce();
-		expect(console.error).not.toHaveBeenCalled();
-		await run();
-		await run();
-		expect(send).toHaveBeenCalledTimes(2);
-		expect(send.mock.lastCall?.[0].input.Key).toContain("/mezz.mp4");
+		await sweep(
+			db,
+			fixtureOrigin(({ name }) =>
+				name === "mezz.mp4" ? { size: bytes.length, body } : undefined,
+			),
+		)();
+
+		for (const operation of [statfs, mkdtemp, open, writeFile])
+			expect(operation).not.toHaveBeenCalled();
+		expect(source.durableMezz?.validation).toBe("verified");
+		expect(store.uploads.size).toBe(0);
+		expect(accepted).toBe(bytes.length);
+		expect(peakPending).toBeLessThanOrEqual(2 * partSize);
+		expect([...partBuffers].map((buffer) => buffer.byteLength)).toEqual([
+			partSize,
+		]);
 	});
+
+	it("retries a transient S3 part failure from the same buffer without rereading the origin", async () => {
+		const bytes = Buffer.alloc(partSize + 1, 23);
+		const source = row();
+		source.a1Digest = sha(bytes);
+		const { db } = database([source]);
+		let produced = 0;
+		const body = streamBytes(bytes, 64 * 1024, (offset, length) => {
+			produced = offset + length;
+		});
+		const origin = fixtureOrigin(({ name }) =>
+			name === "mezz.mp4" ? { size: bytes.length, body } : undefined,
+		);
+		let firstBuffer: Buffer | undefined;
+		const attempts: number[] = [];
+		const store = storage({
+			onPart: ({ input }) => {
+				const number = input.PartNumber ?? 0;
+				attempts.push(number);
+				if (number !== 1) return;
+				expect(produced).toBe(partSize);
+				const part = input.Body as Buffer;
+				expect(sha(part)).toBe(sha(bytes.subarray(0, partSize)));
+				if (!firstBuffer) {
+					firstBuffer = part;
+					throw Object.assign(new Error("try again"), {
+						$metadata: { httpStatusCode: 500 },
+					});
+				}
+				expect(part).toBe(firstBuffer);
+			},
+		});
+		await sweep(db, origin)();
+
+		expect(attempts).toEqual([1, 1, 2]);
+		expect(source.durableMezz?.validation).toBe("verified");
+		expect(
+			origin.streamSourceMezz.mock.calls.map(([input]) => input.name),
+		).toEqual(files);
+		expect(store.uploads.size).toBe(0);
+	});
+
+	it("aborts multipart on an origin stream break and restarts the row after backoff", async () => {
+		const bytes = Buffer.alloc(partSize + 1, 41);
+		const source = row();
+		source.a1Digest = sha(bytes);
+		const onReceipt = vi.fn();
+		const { db } = database([source], onReceipt);
+		const store = storage();
+		let broken = true;
+		const origin = fixtureOrigin(({ name }) => {
+			if (name !== "mezz.mp4") return;
+			const body = streamBytes(bytes, 64 * 1024, (offset) => {
+				if (broken && offset >= partSize)
+					throw new Error("origin disconnected");
+			});
+			return { size: bytes.length, body };
+		});
+		const run = sweep(db, origin);
+		await run();
+		expect(
+			store.send.mock.calls.map(([command]) => command?.constructor),
+		).toEqual([
+			CreateMultipartUploadCommand,
+			UploadPartCommand,
+			AbortMultipartUploadCommand,
+		]);
+		expect(store.uploads.size).toBe(0);
+		expect(store.objects.size).toBe(0);
+		expect(onReceipt).not.toHaveBeenCalled();
+		expect(source.durableMezz).toMatchObject({
+			attempts: 1,
+			notBeforeMs: stamp + 30_000,
+		});
+		await run();
+		expect(origin.streamSourceMezz).toHaveBeenCalledOnce();
+
+		vi.mocked(Date.now).mockReturnValue(stamp + 30_001);
+		broken = false;
+		await run();
+		expect(source.durableMezz?.validation).toBe("verified");
+		expect(onReceipt).toHaveBeenCalledOnce();
+		expect(store.send.mock.calls[4]?.[0]).toMatchObject({
+			input: { UploadId: "upload-2", PartNumber: 1 },
+		});
+	});
+
+	it("aborts before completing a multipart upload when the full mezz SHA mismatches", async () => {
+		const bytes = Buffer.alloc(partSize + 1, 19);
+		const source = row();
+		const { db } = database([source]);
+		const store = storage();
+		await sweep(
+			db,
+			fixtureOrigin(({ name }) =>
+				name === "mezz.mp4"
+					? { size: bytes.length, body: streamBytes(bytes) }
+					: undefined,
+			),
+		)();
+		expect(
+			store.send.mock.calls.map(([command]) => command?.constructor),
+		).toEqual([
+			CreateMultipartUploadCommand,
+			UploadPartCommand,
+			AbortMultipartUploadCommand,
+		]);
+		expect(store.uploads.size).toBe(0);
+		expect(source.durableMezz?.files).toBeUndefined();
+		expect(console.error).toHaveBeenCalledWith(
+			"cap-durable-mezz-failed",
+			source.videoId,
+			"DownloadChecksumMismatch",
+		);
+	});
+
+	it.each(["B1", "B2"] as const)(
+		"REVIEW3 %s: a concurrent mezz leaves the download spool budget intact",
+		async (scenario) => {
+			const fs =
+				await vi.importActual<typeof import("node:fs/promises")>(
+					"node:fs/promises",
+				);
+			const activeWrite = scenario === "B1";
+			const block = 4096;
+			const chunkSize = 64 * 1024;
+			const bytes = Buffer.alloc(activeWrite ? 9 * MiB : partSize + 1, 13);
+			const headroom = activeWrite
+				? 2 * bytes.length + 32 * 1024
+				: 16 * MiB + block;
+			const source = row();
+			source.a1Digest = sha(bytes);
+			const { db } = database([source]);
+			const ready = gate();
+			const downloadOnDisk = gate();
+			const mezzOnDisk = gate();
+			const resumeMezz = gate();
+			let downloadStarted = false;
+			let mezzSpool: FileHandle | undefined;
+			let downloadSpool: FileHandle | undefined;
+			let allocated = 0;
+			async function allocatedBytes(file?: FileHandle) {
+				return file ? (await file.stat()).blocks * 512 : 0;
+			}
+
+			vi.mocked(statfs, { partial: true }).mockImplementation(async () => ({
+				bavail:
+					(reserve + headroom - (await allocatedBytes(mezzSpool))) / block,
+				bsize: block,
+			}));
+			vi.mocked(writeFile).mockImplementation(async (file, data, options) => {
+				if (downloadStarted) {
+					downloadSpool = file as FileHandle;
+					return fs.writeFile(file, data, options);
+				}
+				mezzSpool = file as FileHandle;
+				if (!activeWrite) {
+					ready.release();
+					await downloadOnDisk.wait;
+					return fs.writeFile(file, data, options);
+				}
+				const heldWrite = async function* () {
+					let first = true;
+					for await (const chunk of data as AsyncIterable<Uint8Array>) {
+						yield chunk;
+						if (first) {
+							first = false;
+							ready.release();
+							await resumeMezz.wait;
+						}
+					}
+				};
+				return fs.writeFile(file, heldWrite(), options);
+			});
+			const download = storage({
+				onCreate: async () => {
+					downloadOnDisk.release();
+					if (mezzSpool && !activeWrite) await mezzOnDisk.wait;
+					allocated =
+						(await allocatedBytes(downloadSpool)) +
+						(await allocatedBytes(mezzSpool));
+				},
+			});
+			storage({
+				onCreate: async () => {
+					mezzOnDisk.release();
+					ready.release();
+					await resumeMezz.wait;
+				},
+			});
+			const uploading = sweep(
+				db,
+				fixtureOrigin(({ name }) =>
+					name === "mezz.mp4"
+						? { size: bytes.length, body: streamBytes(bytes, chunkSize) }
+						: undefined,
+				),
+			)();
+			try {
+				await Promise.race([
+					ready.wait,
+					uploading.then(() => {
+						throw new Error("mezz finished before the concurrent download");
+					}),
+				]);
+				downloadStarted = true;
+				await expect(
+					persistDownload(bytes, download.client),
+				).resolves.toMatchObject({
+					size: bytes.length,
+					sha256: source.a1Digest,
+					validation: "verified",
+				});
+			} finally {
+				downloadOnDisk.release();
+				resumeMezz.release();
+				await uploading;
+				vi.mocked(writeFile).mockImplementation(fs.writeFile);
+			}
+			expect(allocated).toBeLessThanOrEqual(headroom);
+			expect(source.durableMezz?.validation).toBe("verified");
+			expect(statfs).toHaveBeenCalledOnce();
+			expect(open).toHaveBeenCalledOnce();
+		},
+	);
 });
