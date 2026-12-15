@@ -26,6 +26,7 @@ export const DOWNLOAD_MAX_FAILURES = 8;
 export const DOWNLOAD_MAX_POLLS = 240;
 export const DOWNLOAD_MAX_FAILED_CYCLES = 3;
 export const DOWNLOAD_FAILED_COOLDOWN_MS = 30 * 60 * 1000;
+export const SUPERSEDED_CHECK_MS = 15_000;
 
 const DOWNLOAD_POLL_MS = 5_000;
 const DOWNLOAD_BACKOFF_MS = [
@@ -386,6 +387,18 @@ async function finishDownload(
 	let status = 500;
 	let busy = false;
 	let receipt: DownloadReceipt | undefined;
+	const superseded = new AbortController();
+	const watcher = setInterval(() => {
+		void publicationPointsAt(database, claimed.payload)
+			.then((current) => {
+				if (!current) {
+					const error = new Error("Revision superseded");
+					error.name = "RevisionSuperseded";
+					superseded.abort(error);
+				}
+			})
+			.catch(() => {});
+	}, SUPERSEDED_CHECK_MS);
 	try {
 		const [revision] = await database
 			.select({
@@ -403,6 +416,7 @@ async function finishDownload(
 			AbortSignal.timeout(
 				downloadTransferMs(revision?.metadataSnapshot?.durationSeconds),
 			),
+			superseded.signal,
 			...(origin.signal ? [origin.signal] : []),
 		]);
 		const stored = (
@@ -436,10 +450,14 @@ async function finishDownload(
 			const { metadataSnapshot, ...identity } = revision;
 			if (!receipt) {
 				receipt = await persistRevisionDownload({ identity, origin, signal });
-				if (
-					!(await markRevisionDownloadReady(database, claimed, receipt, true))
-				)
-					return;
+				const markedReady = await markRevisionDownloadReady(
+					database,
+					claimed,
+					receipt,
+					true,
+				);
+				superseded.signal.throwIfAborted();
+				if (!markedReady) return;
 				already = true;
 			}
 			const snapshot = hlsSnapshot(metadataSnapshot);
@@ -455,13 +473,20 @@ async function finishDownload(
 			if (!(await markRevisionDownloadReady(database, claimed, receipt)))
 				throw new Error("HlsCompletionFenceChanged");
 		}
+		superseded.signal.throwIfAborted();
 	} catch (error) {
+		if (superseded.signal.aborted) {
+			await deleteLeased(database, claimed.id, claimed.leaseToken);
+			return;
+		}
 		alertRevisionDownloadFailure({
 			videoId: claimed.payload.videoId,
 			revisionId: claimed.payload.revisionId,
 			reason: downloadFailureClass(error),
 		});
 		status = 500;
+	} finally {
+		clearInterval(watcher);
 	}
 	const finishedAt = now ?? new Date();
 	// Encode-busy is raised only by the origin's slot wait, never by a broken

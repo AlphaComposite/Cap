@@ -10,6 +10,9 @@ const transfer = vi.hoisted(() => ({
 	localReady: false,
 	wait: null as Promise<void> | null,
 	hlsWait: null as Promise<void> | null,
+	waitForSignal: undefined as
+		| ((phase: "MP4" | "HLS", input: TransferInput) => Promise<void>)
+		| undefined,
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("@cap/database", () => ({ db: () => ({}) }));
@@ -22,28 +25,61 @@ vi.mock("@/lib/instant-finish-source-relocate", () => ({
 }));
 vi.mock("@/lib/revision-download-artifact", async (original) => ({
 	...(await original<typeof import("@/lib/revision-download-artifact")>()),
-	persistRevisionDownload: async (input: { includeHls?: unknown }) => {
+	persistRevisionDownload: async (input: TransferInput) => {
 		transfer.calls += 1;
 		await transfer.wait;
+		await transfer.waitForSignal?.("MP4", input);
 		if (transfer.failed) throw new Error("ReadbackFailed");
 		if (input.includeHls && transfer.hlsFailed)
 			throw new Error("ThumbnailUnavailable");
-		return input.includeHls ? receipt : { ...receipt, hls: undefined };
+		const result =
+			input.identity.revisionId === identity.revisionId ? receipt : nextReceipt;
+		return input.includeHls ? result : { ...result, hls: undefined };
 	},
-	persistRevisionHls: async () => {
+	persistRevisionHls: async (input: TransferInput) => {
 		transfer.hlsCalls += 1;
 		await transfer.hlsWait;
+		await transfer.waitForSignal?.("HLS", input);
 		if (transfer.hlsFailed) throw new Error("ThumbnailUnavailable");
-		return receipt.hls;
+		return (
+			input.identity.revisionId === identity.revisionId ? receipt : nextReceipt
+		).hls;
 	},
 }));
 
 import type { DownloadReceipt } from "@/lib/revision-download-artifact";
 import {
 	pendingRevisionDownloads,
+	SUPERSEDED_CHECK_MS,
 	sweepRevisionDownloads as startSweep,
 	drainRevisionDownloads as sweepRevisionDownloads,
 } from "@/lib/revision-download-job";
+
+type TransferInput = Parameters<
+	typeof import("@/lib/revision-download-artifact").persistRevisionDownload
+>[0];
+
+function pauseTransfer(phase: "MP4" | "HLS") {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	const paused: { signal?: AbortSignal; release: () => void } = {
+		release: resolve,
+	};
+	transfer.waitForSignal = async (
+		activePhase,
+		{ identity: revision, signal },
+	) => {
+		if (activePhase !== phase || revision.revisionId !== identity.revisionId)
+			return;
+		paused.signal = signal;
+		const onAbort = () => resolve();
+		signal.addEventListener("abort", onAbort, { once: true });
+		await promise;
+		signal.removeEventListener("abort", onAbort);
+		if (signal.aborted)
+			throw new DOMException("Transfer canceled", "AbortError");
+	};
+	return paused;
+}
 
 const dialect = new MySqlDialect();
 const identity = {
@@ -53,30 +89,39 @@ const identity = {
 	generation: 7,
 	sourceId: "source1234",
 };
-const receipt: DownloadReceipt = {
-	...identity,
-	validation: "verified",
-	namespace: Array(4).fill("a".repeat(64)).join("/"),
-	bucket: "private",
-	key: "owner1234/video1234/private/edited/revision1234/7/attempt.mp4",
-	versionId: "version1",
-	sha256: "a".repeat(64),
-	size: 123,
-};
-receipt.hls = {
-	validation: "verified",
-	snapshot: { captionsVtt: "", chapters: [], thumbnailSha256: "" },
-	artifacts: Object.fromEntries(
-		[
-			"playlist.m3u8",
-			"init.mp4",
-			"seg/0.m4s",
-			"captions.vtt",
-			"chapters.json",
-			"thumbnail.jpg",
-		].map((name) => [name, { ...receipt }]),
-	),
-};
+const nextIdentity = { ...identity, revisionId: "revision5678", generation: 8 };
+const receipt = makeReceipt(identity);
+const nextReceipt = makeReceipt(nextIdentity);
+
+function makeReceipt(revision: typeof identity): DownloadReceipt {
+	const artifact = {
+		...revision,
+		validation: "verified" as const,
+		namespace: Array(4).fill("a".repeat(64)).join("/"),
+		bucket: "private",
+		key: `${revision.ownerId}/${revision.videoId}/private/edited/${revision.revisionId}/${revision.generation}/attempt.mp4`,
+		versionId: "version1",
+		sha256: "a".repeat(64),
+		size: 123,
+	};
+	return {
+		...artifact,
+		hls: {
+			validation: "verified",
+			snapshot: { captionsVtt: "", chapters: [], thumbnailSha256: "" },
+			artifacts: Object.fromEntries(
+				[
+					"playlist.m3u8",
+					"init.mp4",
+					"seg/0.m4s",
+					"captions.vtt",
+					"chapters.json",
+					"thumbnail.jpg",
+				].map((name) => [name, artifact]),
+			),
+		},
+	};
+}
 
 function workerDb() {
 	const state = {
@@ -88,37 +133,46 @@ function workerDb() {
 		snapshotChanged: false,
 		ready: false,
 		receipt: undefined as unknown,
+		next: { ready: false, receipt: undefined as unknown },
 		localReady: transfer.localReady,
 		deleted: false,
 		polls: 0,
 		attempts: 0,
 	};
-	let payload: Record<string, unknown> = {
+	const payload = (revisionId: string): Record<string, unknown> => ({
 		job: "download",
 		videoId: identity.videoId,
-		revisionId: identity.revisionId,
-	};
-	let taken = false;
+		revisionId,
+	});
+	const jobs = new Map([[1, payload(identity.revisionId)]]);
+	const readPublication = vi.fn(() => [
+		{
+			currentRevisionId: state.currentRevisionId,
+			currentGeneration: state.currentGeneration,
+		},
+	]);
 	const app = {
 		select() {
 			let table = "";
+			let params: unknown[] = [];
 			const run = () => {
 				if (table === "revision_artifact_status") return [];
-				if (table === "video_publication")
+				if (table === "video_publication") return readPublication();
+				if (table === "edit_revision") {
+					const next = params.includes(nextIdentity.revisionId);
 					return [
 						{
-							currentRevisionId: state.currentRevisionId,
-							currentGeneration: state.currentGeneration,
+							...(next ? nextIdentity : identity),
+							metadataSnapshot: {
+								downloadArtifact: next ? state.next.receipt : state.receipt,
+							},
 						},
 					];
-				if (table === "edit_revision")
-					return [
-						{
-							...identity,
-							metadataSnapshot: { downloadArtifact: state.receipt },
-						},
-					];
-				if (table === "outbox") return [{ id: 1, payload: { ...payload } }];
+				}
+				if (table === "outbox" && typeof params[0] === "number") {
+					const payload = jobs.get(params[0]);
+					return payload ? [{ id: params[0], payload: { ...payload } }] : [];
+				}
 				return [];
 			};
 			const chain = Object.assign(Promise.resolve().then(run), {
@@ -126,7 +180,8 @@ function workerDb() {
 					table = getTableName(value);
 					return chain;
 				},
-				where() {
+				where(condition: Parameters<MySqlDialect["sqlToQuery"]>[0]) {
+					params = dialect.sqlToQuery(condition).params;
 					return chain;
 				},
 				innerJoin() {
@@ -139,9 +194,16 @@ function workerDb() {
 					return chain;
 				},
 				for() {
-					if (taken) return Promise.resolve([]);
-					taken = true;
-					return Promise.resolve(run());
+					const due = [...jobs].find(([, payload]) => {
+						const now = Number(params[1]);
+						return (
+							Number(payload.leaseUntilMs ?? 0) <= now &&
+							Number(payload.notBeforeMs ?? 0) <= now
+						);
+					});
+					return Promise.resolve(
+						due ? [{ id: due[0], payload: { ...due[1] } }] : [],
+					);
 				},
 			});
 			return chain;
@@ -150,9 +212,16 @@ function workerDb() {
 			return {
 				set(value: Record<string, unknown>) {
 					return {
-						where: async () => {
-							if (getTableName(table) === "outbox" && value.payload)
-								payload = value.payload as Record<string, unknown>;
+						where: async (
+							condition: Parameters<MySqlDialect["sqlToQuery"]>[0],
+						) => {
+							const [id] = dialect.sqlToQuery(condition).params;
+							if (
+								getTableName(table) === "outbox" &&
+								typeof id === "number" &&
+								value.payload
+							)
+								jobs.set(id, value.payload as Record<string, unknown>);
 							if (value.state === "READY") state.ready = true;
 						},
 					};
@@ -161,8 +230,12 @@ function workerDb() {
 		},
 		delete() {
 			return {
-				where: async () => {
-					state.deleted = true;
+				where: async (condition: Parameters<MySqlDialect["sqlToQuery"]>[0]) => {
+					const [id, token] = dialect.sqlToQuery(condition).params;
+					if (typeof id !== "number" || jobs.get(id)?.leaseToken !== token)
+						return;
+					jobs.delete(id);
+					if (id === 1) state.deleted = true;
 				},
 			};
 		},
@@ -182,7 +255,9 @@ function workerDb() {
 			expect(compiled.sql).toContain("'$.leaseToken'");
 			expect(compiled.sql).toContain("'$.leaseUntilMs'");
 			expect(compiled.sql).toContain("UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))");
-			expect(compiled.params).toContain(payload.leaseToken);
+			expect(compiled.params).toContain(
+				jobs.get(Number(compiled.params[0]))?.leaseToken,
+			);
 			const stored = compiled.params.find(
 				(value) => typeof value === "string" && value.startsWith('{"ownerId"'),
 			);
@@ -197,16 +272,26 @@ function workerDb() {
 				(!completed.hls || !state.snapshotChanged) &&
 				!state.tokenChanged &&
 				!state.expired &&
-				state.currentRevisionId === identity.revisionId &&
-				state.currentGeneration === identity.generation;
+				state.currentRevisionId === completed.revisionId &&
+				state.currentGeneration === completed.generation;
 			if (allowed) {
-				state.ready = true;
-				state.receipt = completed;
+				if (completed.revisionId === identity.revisionId) {
+					state.ready = true;
+					state.receipt = completed;
+				} else {
+					state.next.ready = true;
+					state.next.receipt = completed;
+				}
 			}
 			return [{ affectedRows: allowed ? 2 : 0 }, []];
 		},
 	};
-	return { app, state };
+	const saveNextRevision = () => {
+		state.currentRevisionId = nextIdentity.revisionId;
+		state.currentGeneration = nextIdentity.generation;
+		jobs.set(2, payload(nextIdentity.revisionId));
+	};
+	return { app, state, jobs, readPublication, saveNextRevision };
 }
 
 describe("post-await durable job completion fencing", () => {
@@ -219,8 +304,97 @@ describe("post-await durable job completion fencing", () => {
 			localReady: false,
 			wait: null,
 			hlsWait: null,
+			waitForSignal: undefined,
 		});
 		vi.spyOn(console, "error").mockImplementation(() => {});
+	});
+	it.each(["HLS", "MP4"] as const)(
+		"aborts superseded %s and completes the next save in the same drain",
+		async (phase) => {
+			vi.useFakeTimers();
+			const { app, state, jobs, saveNextRevision } = workerDb();
+			const update = vi.spyOn(app, "update");
+			const paused = pauseTransfer(phase);
+			const requestDownload = vi.fn(async () => ({ status: 200 }));
+			const run = sweepRevisionDownloads(app, {
+				origin: {
+					prepareRevision: vi.fn(),
+					selectFrames: vi.fn(),
+					fetchArtifact: vi.fn(),
+					requestDownload,
+				},
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(90_000);
+				expect(paused.signal?.aborted).toBe(false);
+				expect(state.ready).toBe(phase === "HLS");
+				const oldReceipt = state.receipt;
+				const leaseUntil = jobs.get(1)?.leaseUntilMs;
+				expect(leaseUntil).toBeGreaterThan(Date.now() + SUPERSEDED_CHECK_MS);
+
+				saveNextRevision();
+				expect(state.next.ready).toBe(false);
+				await vi.advanceTimersByTimeAsync(SUPERSEDED_CHECK_MS + 1);
+				expect(paused.signal?.reason).toMatchObject({
+					name: "RevisionSuperseded",
+				});
+				await run;
+
+				expect(state.deleted).toBe(true);
+				expect(state.ready).toBe(phase === "HLS");
+				expect(state.receipt).toBe(oldReceipt);
+				expect(state.next).toEqual({ ready: true, receipt: nextReceipt });
+				expect(jobs.size).toBe(0);
+				expect(update).toHaveBeenCalledTimes(2);
+				expect(requestDownload.mock.calls).toHaveLength(2);
+				expect(requestDownload).toHaveBeenLastCalledWith(
+					expect.objectContaining({ revisionId: nextIdentity.revisionId }),
+				);
+				expect(console.error).not.toHaveBeenCalled();
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				paused.release();
+				await run;
+				vi.useRealTimers();
+			}
+		},
+	);
+	it("keeps the current transfer running after a transient publication read error", async () => {
+		vi.useFakeTimers();
+		const { app, state, readPublication } = workerDb();
+		const paused = pauseTransfer("MP4");
+		const run = sweepRevisionDownloads(app, {
+			origin: {
+				prepareRevision: vi.fn(),
+				selectFrames: vi.fn(),
+				fetchArtifact: vi.fn(),
+				requestDownload: async () => ({ status: 200 }),
+			},
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(paused.signal?.aborted).toBe(false);
+			readPublication.mockImplementationOnce(() => {
+				throw new Error("Transient publication read error");
+			});
+			await vi.advanceTimersByTimeAsync(SUPERSEDED_CHECK_MS);
+			expect(readPublication).toHaveBeenCalledTimes(2);
+			expect(paused.signal?.aborted).toBe(false);
+			await vi.advanceTimersByTimeAsync(SUPERSEDED_CHECK_MS);
+			expect(readPublication).toHaveBeenCalledTimes(3);
+			expect(paused.signal?.aborted).toBe(false);
+
+			paused.release();
+			await run;
+			expect(state.receipt).toEqual(receipt);
+			expect(state.deleted).toBe(true);
+			expect(console.error).not.toHaveBeenCalled();
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			paused.release();
+			await run;
+			vi.useRealTimers();
+		}
 	});
 	it("does not hold the publication tick while a single background export is in flight", async () => {
 		let release = () => {};
