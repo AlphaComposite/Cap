@@ -359,6 +359,42 @@ describe("post-await durable job completion fencing", () => {
 			}
 		},
 	);
+	it.each(["HLS", "MP4"] as const)(
+		"drops superseded %s when the save lands between watcher polls",
+		async (phase) => {
+			vi.useFakeTimers();
+			const { app, state, jobs, saveNextRevision } = workerDb();
+			const paused = pauseTransfer(phase);
+			const requestDownload = vi.fn(async () => ({ status: 200 }));
+			const run = sweepRevisionDownloads(app, {
+				origin: {
+					prepareRevision: vi.fn(),
+					selectFrames: vi.fn(),
+					fetchArtifact: vi.fn(),
+					requestDownload,
+				},
+			});
+			try {
+				await vi.advanceTimersByTimeAsync(90_000);
+				saveNextRevision();
+				// Transfer finishes before the next watcher poll.
+				paused.release();
+				await vi.advanceTimersByTimeAsync(1);
+				await run;
+
+				expect(paused.signal?.aborted).toBe(false);
+				expect(state.deleted).toBe(true);
+				expect(state.next).toEqual({ ready: true, receipt: nextReceipt });
+				expect(jobs.size).toBe(0);
+				expect(console.error).not.toHaveBeenCalled();
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				paused.release();
+				await run;
+				vi.useRealTimers();
+			}
+		},
+	);
 	it("keeps the current transfer running after a transient publication read error", async () => {
 		vi.useFakeTimers();
 		const { app, state, readPublication } = workerDb();
@@ -459,7 +495,8 @@ describe("post-await durable job completion fencing", () => {
 		if (race === "side-snapshot") {
 			expect((state.receipt as DownloadReceipt).hls).toBeUndefined();
 		} else expect(state.receipt).toBeUndefined();
-		expect(state.deleted).toBe(false);
+		// A superseded job releases its slot (vk-148).
+		expect(state.deleted).toBe(race === "revision");
 	});
 	it.each([
 		"revision",
@@ -491,7 +528,7 @@ describe("post-await durable job completion fencing", () => {
 			expect(state.ready).toBe(false);
 			expect(transfer.calls).toBe(1);
 			expect(state.receipt).toBeUndefined();
-			expect(state.deleted).toBe(false);
+			expect(state.deleted).toBe(race === "revision");
 		},
 	);
 	it("records the verified receipt and consumes the held job when still current", async () => {
@@ -562,7 +599,7 @@ describe("post-await durable job completion fencing", () => {
 				await run;
 			}
 			expect((state.receipt as DownloadReceipt).hls).toBeUndefined();
-			expect(state.deleted).toBe(false);
+			expect(state.deleted).toBe(race === "revision");
 			expect(transfer.calls).toBe(1);
 		},
 	);

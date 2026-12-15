@@ -387,6 +387,9 @@ async function finishDownload(
 	let status = 500;
 	let busy = false;
 	let receipt: DownloadReceipt | undefined;
+	// A failed read counts as current so the normal retry path decides.
+	const stillCurrent = () =>
+		publicationPointsAt(database, claimed.payload).catch(() => true);
 	const superseded = new AbortController();
 	const watcher = setInterval(() => {
 		void publicationPointsAt(database, claimed.payload)
@@ -457,7 +460,14 @@ async function finishDownload(
 					true,
 				);
 				superseded.signal.throwIfAborted();
-				if (!markedReady) return;
+				if (!markedReady) {
+					// The READY fence also rejects a revision superseded between
+					// watcher polls; release the slot instead of holding the lease.
+					if (!(await stillCurrent())) {
+						await deleteLeased(database, claimed.id, claimed.leaseToken);
+					}
+					return;
+				}
 				already = true;
 			}
 			const snapshot = hlsSnapshot(metadataSnapshot);
@@ -475,7 +485,10 @@ async function finishDownload(
 		}
 		superseded.signal.throwIfAborted();
 	} catch (error) {
-		if (superseded.signal.aborted) {
+		// Covers failures raised after a save that landed between watcher polls
+		// (e.g. HlsCompletionFenceChanged): a superseded job is dropped, never
+		// alerted or rescheduled.
+		if (superseded.signal.aborted || !(await stillCurrent())) {
 			await deleteLeased(database, claimed.id, claimed.leaseToken);
 			return;
 		}
