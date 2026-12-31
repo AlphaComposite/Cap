@@ -129,7 +129,7 @@ export async function transcribeVideoWorkflow(
 	try {
 		videoData = await validateVideo(videoId, userId, payload.earlyFromSegments);
 	} catch (error) {
-		await markError(videoId);
+		await markError(videoId, undefined, undefined, { requireUnclaimed: true });
 		throw error;
 	}
 
@@ -192,7 +192,9 @@ export async function transcribeVideoWorkflow(
 				);
 
 				if (segments.status === "no-audio") {
-					await markNoAudio(videoId);
+					await markNoAudio(videoId, undefined, undefined, {
+						requireUnclaimed: true,
+					});
 					return {
 						success: true,
 						message: "Video has no audio track - skipped transcription",
@@ -236,7 +238,9 @@ export async function transcribeVideoWorkflow(
 			}
 
 			if (!audioUrl) {
-				await markNoAudio(videoId, reservationToken);
+				await markNoAudio(videoId, reservationToken, undefined, {
+					requireUnclaimed: true,
+				});
 				return {
 					success: true,
 					message: "Video has no audio track - skipped transcription",
@@ -276,6 +280,7 @@ export async function transcribeVideoWorkflow(
 				videoId,
 				reservationToken,
 				videoData.speakerLabelTranscriptId,
+				{ requireUnclaimed: true },
 			);
 			if (ownsTempAudio)
 				await cleanupTempAudio(
@@ -295,6 +300,7 @@ export async function transcribeVideoWorkflow(
 			videoId,
 			reservationToken,
 			videoData.speakerLabelTranscriptId,
+			{ requireUnclaimed: true },
 		);
 		if (ownsTempAudio)
 			await cleanupTempAudio(
@@ -625,10 +631,13 @@ async function markSkipped(videoId: string): Promise<void> {
 	await clearLiveTranscriptFlag(videoId);
 }
 
+type TranscriptionStatusOptions = { requireUnclaimed: true };
+
 export async function markNoAudio(
 	videoId: string,
 	reservationToken?: string,
 	transcriptId?: string,
+	options?: TranscriptionStatusOptions,
 ): Promise<void> {
 	"use step";
 
@@ -637,6 +646,7 @@ export async function markNoAudio(
 		"NO_AUDIO",
 		reservationToken,
 		transcriptId,
+		options,
 	);
 }
 
@@ -644,6 +654,7 @@ export async function markError(
 	videoId: string,
 	reservationToken?: string,
 	transcriptId?: string,
+	options?: TranscriptionStatusOptions,
 ): Promise<void> {
 	"use step";
 
@@ -652,6 +663,7 @@ export async function markError(
 		"ERROR",
 		reservationToken,
 		transcriptId,
+		options,
 	);
 }
 
@@ -660,6 +672,7 @@ async function markTranscriptionStatus(
 	transcriptionStatus: "NO_AUDIO" | "ERROR",
 	reservationToken?: string,
 	transcriptId?: string,
+	options?: TranscriptionStatusOptions,
 ): Promise<void> {
 	await db().transaction(async (tx) => {
 		// Match admission's lock order so a new claim cannot slip past this check.
@@ -671,7 +684,9 @@ async function markTranscriptionStatus(
 			? claim?.token === reservationToken
 			: transcriptId
 				? claim?.transcriptId === transcriptId
-				: !claim;
+				: !claim ||
+					(!options?.requireUnclaimed &&
+						(!claim.adopted || claim.state === "accepted"));
 		if (!canWrite) return;
 
 		await tx

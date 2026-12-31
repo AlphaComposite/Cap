@@ -1665,6 +1665,7 @@ describe("transcribeVideoWorkflow", () => {
 			await expect(transcribeVideoWorkflow(payload)).rejects.toThrow(
 				"outcome unknown",
 			);
+			expect(videoRow.transcriptionStatus).toBe("PROCESSING");
 			return { id: "labeled-job" };
 		});
 		mocks.waitUntilReady.mockResolvedValueOnce({
@@ -2073,24 +2074,75 @@ describe("transcribeVideoWorkflow", () => {
 		expect(mocks.submit).toHaveBeenCalledOnce();
 	});
 
-	it.each(["NO_AUDIO", "ERROR"] as const)(
-		"ignores a queued tokenless %s step after adoption",
-		async (status) => {
-			const { reserveSpeakerLabelRecording } = await import(
-				"@/lib/speaker-label-claim"
+	describe.each(["NO_AUDIO", "ERROR"] as const)(
+		"queued tokenless %s",
+		(status) => {
+			it.each(["no claim", "reserved", "accepted", "adopted then accepted"])(
+				"applies the status with %s",
+				async (claimState) => {
+					const { reserveSpeakerLabelRecording } = await import(
+						"@/lib/speaker-label-claim"
+					);
+					const steps = await import("@/workflows/transcribe");
+					if (
+						claimState === "reserved" ||
+						claimState === "adopted then accepted"
+					) {
+						await reserveSpeakerLabelRecording(videoRow, "auto");
+					}
+					if (
+						claimState === "accepted" ||
+						claimState === "adopted then accepted"
+					) {
+						await steps.submitSpeakerLabeledTranscription(
+							"https://storage.test/audio",
+							"auto",
+							...(await speakerSubmitBinding(claimState === "accepted")),
+						);
+						expect(state.claim).toMatchObject({
+							state: "accepted",
+							transcriptId: "labeled-job",
+						});
+					}
+					const runtime = await stepRuntime();
+					const step =
+						status === "NO_AUDIO" ? steps.markNoAudio : steps.markError;
+					await runtime.register("legacy-status", step, [videoRow.id]);
+					await runtime.deliver("legacy-status");
+					expect(runtime.events.map(({ eventType }) => eventType)).toEqual([
+						"step_started",
+						"step_completed",
+					]);
+					expect(videoRow.transcriptionStatus).toBe(status);
+					expect(state.claim?.adopted).toBe(
+						claimState === "adopted then accepted" ? true : undefined,
+					);
+				},
 			);
-			const { markNoAudio, markError } = await import("@/workflows/transcribe");
-			const step = status === "NO_AUDIO" ? markNoAudio : markError;
-			const runtime = await stepRuntime();
-			const [, oldToken] = await speakerSubmitBinding();
-			await runtime.register("legacy-status", step, [videoRow.id]);
-			const { claim } = await reserveSpeakerLabelRecording(videoRow, "auto");
-			expect(claim.token).not.toBe(oldToken);
-			await runtime.deliver("legacy-status");
-			expect(videoRow.transcriptionStatus).toBe("PROCESSING");
-			expect(mocks.updates).toHaveLength(0);
-			await step(videoRow.id, claim.token);
-			expect(videoRow.transcriptionStatus).toBe(status);
+
+			it("preserves PROCESSING after adoption", async () => {
+				const { loadSpeakerLabelClaim, reserveSpeakerLabelRecording } =
+					await import("@/lib/speaker-label-claim");
+				const { markNoAudio, markError } = await import(
+					"@/workflows/transcribe"
+				);
+				const step = status === "NO_AUDIO" ? markNoAudio : markError;
+				const runtime = await stepRuntime();
+				const [, oldToken] = await speakerSubmitBinding();
+				await runtime.register("legacy-status", step, [videoRow.id]);
+				const { claim } = await reserveSpeakerLabelRecording(videoRow, "auto");
+				expect(claim.token).not.toBe(oldToken);
+				await runtime.deliver("legacy-status");
+				await step(videoRow.id, oldToken);
+				expect(videoRow.transcriptionStatus).toBe("PROCESSING");
+				expect(mocks.updates).toHaveLength(0);
+				await step(videoRow.id, claim.token);
+				expect(videoRow.transcriptionStatus).toBe(status);
+				expect(await loadSpeakerLabelClaim(videoRow.id)).toMatchObject({
+					adopted: true,
+					token: claim.token,
+				});
+			});
 		},
 	);
 

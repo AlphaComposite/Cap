@@ -44,6 +44,7 @@ const httpSchema = z.object({
 });
 const submitSchema = bindingSchema.extend({
 	token: z.string().uuid(),
+	adopted: z.literal(true).optional(),
 	language: z.string().min(1),
 	deadlineMs: z.number().finite().positive(),
 	http: httpSchema.optional(),
@@ -63,6 +64,7 @@ const reservationSchema = bindingSchema
 	.extend({
 		state: z.literal("reserved"),
 		token: z.string().uuid(),
+		adopted: z.literal(true).optional(),
 		language: z.string().min(1),
 		transcriptId: z.undefined(),
 		audio: audioSchema.optional(),
@@ -395,6 +397,7 @@ export async function reserveSpeakerLabelRecording(
 			storageIntegrationId: video.storageIntegrationId ?? null,
 			language,
 			token: randomUUID(),
+			adopted: existing ? true : undefined,
 		};
 		requireOneWrite(
 			await tx.execute(
@@ -483,6 +486,7 @@ export async function reserveSpeakerLabelSubmit(
 			state: "submitting",
 			language,
 			token: existing.token,
+			adopted: existing.adopted,
 			deadlineMs: Date.now() + SPEAKER_LABEL_DEADLINE_MS,
 			http: { audio: existing.audio, uploadSpent: true },
 		};
