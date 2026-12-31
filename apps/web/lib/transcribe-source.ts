@@ -5,6 +5,13 @@ import {
 } from "@/lib/source-relocation";
 import { SPEAKER_LABEL_TEMP_AUDIO_FILENAME } from "@/lib/transcribe-constants";
 
+export function speakerLabelTempAudioKey(
+	videoId: string,
+	token: string,
+): string {
+	return `private/source/${videoId}/audio-temp-speaker/${token}.mp3`;
+}
+
 export function transcribeTempAudioKey(
 	userId: string,
 	videoId: string,

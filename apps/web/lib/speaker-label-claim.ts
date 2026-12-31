@@ -8,6 +8,7 @@ import { sql } from "drizzle-orm";
 import { FatalError, RetryableError } from "workflow";
 import { z } from "zod";
 import { isTransientHttpStatus } from "@/lib/http-status";
+import { speakerLabelTempAudioKey } from "@/lib/transcribe-source";
 
 export const SPEAKER_LABEL_JOB = "speaker-label-submit";
 const LEGACY_TRANSCRIPT_JOB = "legacy-transcript-submit";
@@ -26,6 +27,7 @@ const audioSchema = bindingSchema.extend({
 	sha256: z.string().regex(/^[a-f0-9]{64}$/),
 	bytes: z.number().int().positive(),
 	durationSeconds: z.number().finite().positive(),
+	objectKey: z.string().min(1).optional(),
 });
 const opaqueHandle = z
 	.string()
@@ -412,19 +414,6 @@ export async function reserveSpeakerLabelRecording(
 	});
 }
 
-export async function withSpeakerLabelToken(
-	videoId: string,
-	token: string,
-	run: (tx: Pick<ReturnType<typeof db>, "update">) => Promise<void>,
-) {
-	await db().transaction(async (tx) => {
-		await lockRecording(videoId, tx);
-		if ((await loadSpeakerLabelClaim(videoId, tx))?.token === token) {
-			await run(tx);
-		}
-	});
-}
-
 export async function reserveSpeakerLabelSubmit(
 	source: SpeakerLabelSource,
 	language: AiGenerationLanguage,
@@ -479,6 +468,9 @@ export async function reserveSpeakerLabelSubmit(
 		if (
 			!existing.audio ||
 			!sameSource(source, existing.audio) ||
+			(existing.audio.objectKey !== undefined &&
+				existing.audio.objectKey !==
+					speakerLabelTempAudioKey(source.videoId, existing.token)) ||
 			!audioBuffer ||
 			existing.audio.bytes !== audioBuffer.byteLength ||
 			existing.audio.sha256 !==
@@ -509,13 +501,18 @@ export async function bindSpeakerLabelAudio(
 	token: string | undefined,
 	buffer: Uint8Array,
 	durationSeconds: number,
-	writeAudio?: () => Promise<void>,
+	writeAudio?: (objectKey: string) => Promise<void>,
 ) {
+	if (!token) {
+		throw new FatalError("Speaker-label reservation required");
+	}
+	const objectKey = speakerLabelTempAudioKey(source.videoId, token);
 	const audio = audioSchema.parse({
 		...source,
 		sha256: createHash("sha256").update(buffer).digest("hex"),
 		bytes: buffer.byteLength,
 		durationSeconds,
+		objectKey,
 	});
 	await db().transaction(async (tx) => {
 		await lockRecording(source.videoId, tx);
@@ -533,7 +530,11 @@ export async function bindSpeakerLabelAudio(
 			claim.bucket !== source.bucket ||
 			claim.storageIntegrationId !== source.storageIntegrationId ||
 			!sameSource(source, current) ||
-			(claim.audio && JSON.stringify(claim.audio) !== JSON.stringify(audio))
+			(claim.audio &&
+				JSON.stringify({
+					...claim.audio,
+					objectKey: claim.audio.objectKey ?? objectKey,
+				}) !== JSON.stringify(audio))
 		) {
 			throw new FatalError(
 				"Speaker-label extraction binding changed; reconciliation required",
@@ -545,9 +546,9 @@ export async function bindSpeakerLabelAudio(
 			WHERE videoId = ${source.videoId} AND job = ${SPEAKER_LABEL_JOB}
 		`),
 		);
-		// The shared audio key must be written before another run can take the row lock.
-		await writeAudio?.();
+		await writeAudio?.(objectKey);
 	});
+	return objectKey;
 }
 
 export async function reserveSpeakerLabelHttpSubmit(
