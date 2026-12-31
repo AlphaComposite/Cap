@@ -235,9 +235,7 @@ export async function speakerLabelHoldsEdits(
 	// ponytail: saving can start just before the deadline, so the hold runs 30 min past it.
 	if (claim.state !== "reserved")
 		return Date.now() < claim.deadlineMs + SPEAKER_LABEL_SAVE_GRACE_MS;
-	// ponytail: a reservation holds for at most 2 h, far beyond any live preparation/extraction (prepare
-	// retries ~5 min). Past that the job is dead, and a dead reservation would otherwise hold edits forever
-	// (its recovery rerun refuses the unknown claim without leaving PROCESSING). Reconciling it is separate.
+	// Expire the edit hold even if a run is still waiting for its preserved source.
 	const [row] = rows(
 		await executor.execute(sql`
 		SELECT createdAt >= NOW(3) - INTERVAL ${SPEAKER_LABEL_RESERVATION_HOLD_S} SECOND AS live
@@ -252,6 +250,21 @@ export async function loadSpeakerLabelSource(
 	ownerId: string,
 	executor: Executor = db(),
 ): Promise<SpeakerLabelSource> {
+	const source = await findSpeakerLabelSource(videoId, ownerId, executor);
+	if (!source) {
+		throw new RetryableError("Speaker-label preserved source is not ready", {
+			retryAfter: "5 seconds",
+		});
+	}
+	return source;
+}
+
+export async function findSpeakerLabelSource(
+	videoId: string,
+	ownerId: string,
+	executor: Executor,
+	expectedStorage?: Pick<SpeakerLabelSource, "bucket" | "storageIntegrationId">,
+): Promise<SpeakerLabelSource | null> {
 	const found = rows(
 		await executor.execute(sql`
 		SELECT v.id AS videoId, v.ownerId, v.bucket, v.storageIntegrationId, v.transcriptionStatus,
@@ -273,7 +286,6 @@ export async function loadSpeakerLabelSource(
 	if (source?.transcriptionStatus === "COMPLETE") {
 		throw new FatalError("Speaker-label transcription already completed");
 	}
-	const parsed = bindingSchema.safeParse(source);
 	if (
 		source == null ||
 		!isSpeakerLabelCompletedSource({
@@ -285,13 +297,19 @@ export async function loadSpeakerLabelSource(
 		throw new FatalError("Speaker-label completed original source unavailable");
 	}
 	if (
+		expectedStorage &&
+		(source.bucket !== expectedStorage.bucket ||
+			source.storageIntegrationId !== expectedStorage.storageIntegrationId)
+	) {
+		throw new FatalError("Speaker-label recording storage changed");
+	}
+	const parsed = bindingSchema.safeParse(source);
+	if (
 		!parsed.success ||
 		!parsed.data.sourceKey.startsWith(`private/source/${videoId}/`) ||
 		(source.uploadPhase != null && source.uploadPhase !== "complete")
 	) {
-		throw new RetryableError("Speaker-label preserved source is not ready", {
-			retryAfter: "5 seconds",
-		});
+		return null;
 	}
 	return parsed.data;
 }
@@ -324,7 +342,7 @@ export async function reserveSpeakerLabelRecording(
 			);
 		}
 		if (
-			existing?.state === "accepted" &&
+			(existing?.state === "accepted" || existing?.state === "reserved") &&
 			(existing.ownerId !== current.ownerId ||
 				existing.bucket !== current.bucket ||
 				existing.storageIntegrationId !== current.storageIntegrationId ||
@@ -347,7 +365,11 @@ export async function reserveSpeakerLabelRecording(
 				"Speaker-label claim holds this recording; reconciliation required",
 			);
 		}
-		if (existing && existing.state !== "accepted") {
+		if (
+			existing &&
+			existing.state !== "accepted" &&
+			existing.state !== "reserved"
+		) {
 			throw new FatalError(
 				"Speaker-labeled submission outcome unknown; do not resubmit",
 			);
@@ -361,7 +383,8 @@ export async function reserveSpeakerLabelRecording(
 			`),
 			);
 		}
-		if (existing) return { claim: existing, completed: false };
+		if (existing?.state === "accepted")
+			return { claim: existing, completed: false };
 		const reservation: SpeakerLabelReservation = {
 			state: "reserved",
 			videoId: video.id,
@@ -372,13 +395,33 @@ export async function reserveSpeakerLabelRecording(
 			token: randomUUID(),
 		};
 		requireOneWrite(
-			await tx.execute(sql`
+			await tx.execute(
+				existing
+					? sql`
+			UPDATE outbox SET payload = ${JSON.stringify(reservation)}, createdAt = NOW(3)
+			WHERE videoId = ${video.id} AND job = ${SPEAKER_LABEL_JOB}
+		`
+					: sql`
 			INSERT INTO outbox (videoId, revisionId, job, payload, createdAt)
 			VALUES (${video.id}, 'speaker-label-v1', ${SPEAKER_LABEL_JOB},
 				${JSON.stringify(reservation)}, NOW(3))
-		`),
+		`,
+			),
 		);
 		return { claim: reservation, completed: false };
+	});
+}
+
+export async function withSpeakerLabelToken(
+	videoId: string,
+	token: string,
+	run: (tx: Pick<ReturnType<typeof db>, "update">) => Promise<void>,
+) {
+	await db().transaction(async (tx) => {
+		await lockRecording(videoId, tx);
+		if ((await loadSpeakerLabelClaim(videoId, tx))?.token === token) {
+			await run(tx);
+		}
 	});
 }
 
@@ -407,6 +450,14 @@ export async function reserveSpeakerLabelSubmit(
 		if (!existing || existing.language !== language) {
 			throw new FatalError("Speaker-label reservation required");
 		}
+		if (
+			(existing.state === "reserved" || reservationToken !== undefined) &&
+			existing.token !== reservationToken
+		) {
+			throw new FatalError(
+				"Speaker-label reservation changed; reconciliation required",
+			);
+		}
 		if (existing.state !== "reserved") {
 			if (!sameSource(source, existing))
 				throw new FatalError("Speaker-label claim source mismatch");
@@ -417,7 +468,6 @@ export async function reserveSpeakerLabelSubmit(
 			return { submit: false, claim: existing };
 		}
 		if (
-			existing.token !== reservationToken ||
 			existing.ownerId !== source.ownerId ||
 			existing.bucket !== source.bucket ||
 			existing.storageIntegrationId !== source.storageIntegrationId
@@ -459,6 +509,7 @@ export async function bindSpeakerLabelAudio(
 	token: string | undefined,
 	buffer: Uint8Array,
 	durationSeconds: number,
+	writeAudio?: () => Promise<void>,
 ) {
 	const audio = audioSchema.parse({
 		...source,
@@ -494,6 +545,8 @@ export async function bindSpeakerLabelAudio(
 			WHERE videoId = ${source.videoId} AND job = ${SPEAKER_LABEL_JOB}
 		`),
 		);
+		// The shared audio key must be written before another run can take the row lock.
+		await writeAudio?.();
 	});
 }
 
