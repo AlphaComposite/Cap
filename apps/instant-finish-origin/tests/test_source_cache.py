@@ -841,8 +841,8 @@ class SourceCacheTests(unittest.TestCase):
         self.assertEqual(decision, "evicted")
 
     def test_commit_connection_loss_leaves_journal_reversible(self):
-        # The journal is promoted while the FOR SHARE fence is held; if MySQL then fails to acknowledge the
-        # transaction, the promotion is undone and the source is restored in place.
+        # The journal moves to the acknowledging name while the FOR SHARE fence is held; if MySQL then fails to
+        # acknowledge the transaction, the members are restored from that journal and the source stays in place.
         self.setup_cache()
         inode = self.directory.stat().st_ino
         pool = MagicMock()
@@ -854,7 +854,7 @@ class SourceCacheTests(unittest.TestCase):
 
         def lose_session():
             work = self.app.cache / "source-cache-work"
-            observed.extend(path.name.startswith("acking-evict-v4-") for path in work.iterdir())
+            observed.extend(path.name.startswith("acking-evict-v5-") for path in work.iterdir())
             observed.append(self.directory.exists())
             raise OSError("commit connection lost")
 
@@ -911,6 +911,31 @@ class SourceCacheTests(unittest.TestCase):
         self.assertEqual(self.directory.stat().st_ino, inode)
         self.assertEqual(list(work.iterdir()), [])
 
+    def test_legacy_v4_deleting_journal_is_restored_on_upgrade(self):
+        # A v4 build could name a journal "evict-v4-*" before MySQL acknowledged the decision; recovery must restore
+        # it rather than finish the deletion.
+        self.setup_cache()
+        inode = self.directory.stat().st_ino
+        cache = self.app.source_cache
+
+        class Died(BaseException):
+            pass
+
+        def die():
+            raise Died()
+
+        store = self.mysql_fence_store(die)
+        with (patch.object(self.app.store, "eviction_commit", store.eviction_commit, create=True),
+              patch.object(cache, "_rollback", lambda trash: None)):
+            with self.assertRaises(Died):
+                self.evict()
+        work = self.app.cache / "source-cache-work"
+        (journal,) = list(work.iterdir())
+        journal.rename(work / ("evict-v4-" + journal.name.split("evict-v5-", 1)[1]))
+        cache.recover()
+        self.assertEqual(self.directory.stat().st_ino, inode)
+        self.assertEqual(list(work.iterdir()), [])
+
     def test_failed_final_rename_leaves_journal_reversible(self):
         # If the acknowledged journal cannot take its committed name, the source is restored, not deleted.
         self.setup_cache()
@@ -919,7 +944,7 @@ class SourceCacheTests(unittest.TestCase):
         real_rename = Path.rename
 
         def rename(path, target):
-            if Path(target).name.startswith("evict-v4-"):
+            if Path(target).name.startswith("evict-v5-"):
                 raise OSError("injected rename failure")
             return real_rename(path, target)
 

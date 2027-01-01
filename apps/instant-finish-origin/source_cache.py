@@ -39,10 +39,13 @@ RESTORE_SECONDS = 20 * 60
 SWEEP_SECONDS = 5 * 60
 HEX = re.compile(r"[a-f0-9]{64}")
 CACHE_ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
-PENDING_PREFIX = "pending-evict-v4-"
-ACKING_PREFIX = "acking-evict-v4-"
-TRASH_PREFIX = "evict-v4-"
-RETAINED_PREFIX = "retained-evict-v4-"
+PENDING_PREFIX = "pending-evict-v5-"
+ACKING_PREFIX = "acking-evict-v5-"
+TRASH_PREFIX = "evict-v5-"
+RETAINED_PREFIX = "retained-evict-v5-"
+# Journals written by unreleased v4 builds could carry the deleting name before MySQL acknowledged the decision, so
+# recovery restores every v4 journal instead of trusting its name.
+LEGACY_REVERSIBLE = ("pending-evict-v4-", "acking-evict-v4-", "evict-v4-")
 JOURNAL = "journal.json"
 FINGERPRINT = "original.fingerprint.json"
 
@@ -543,7 +546,7 @@ class SourceCache:
             _sync(parent)
         _sync(trash)
         if conflicts:
-            name = trash.name.removeprefix(PENDING_PREFIX).removeprefix(ACKING_PREFIX)
+            name = trash.name.split("evict-", 1)[1]
             trash.rename(trash.with_name(RETAINED_PREFIX + name))
             print(f"source-cache rollback-conflict cache={root.name} members={','.join(conflicts)}",
                   file=sys.stderr, flush=True)
@@ -563,7 +566,7 @@ class SourceCache:
                     continue
                 trash = Path(entry.path)
                 try:
-                    if entry.name.startswith((PENDING_PREFIX, ACKING_PREFIX)):
+                    if entry.name.startswith((PENDING_PREFIX, ACKING_PREFIX, *LEGACY_REVERSIBLE)):
                         if (trash / JOURNAL).is_file():
                             self._rollback(trash)
                         else:
