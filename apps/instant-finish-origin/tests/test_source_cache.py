@@ -854,7 +854,7 @@ class SourceCacheTests(unittest.TestCase):
 
         def lose_session():
             work = self.app.cache / "source-cache-work"
-            observed.extend(path.name.startswith("evict-v4-") for path in work.iterdir())
+            observed.extend(path.name.startswith("acking-evict-v4-") for path in work.iterdir())
             observed.append(self.directory.exists())
             raise OSError("commit connection lost")
 
@@ -864,28 +864,71 @@ class SourceCacheTests(unittest.TestCase):
         self.assertEqual(observed, [True, False])
         connection.rollback.assert_called_once()
         self.assertEqual(self.directory.stat().st_ino, inode)
-        self.assertEqual(list((self.app.cache / "source-cache-work").glob("evict-v4-*")), [])
+        self.assertEqual(list((self.app.cache / "source-cache-work").iterdir()), [])
 
-    def test_publication_writer_cannot_commit_between_fence_and_promotion(self):
-        # The journal must already be promoted when the fence transaction is acknowledged: nothing a writer commits
-        # after the acknowledgement can precede the promotion.
-        self.setup_cache()
+    def mysql_fence_store(self, on_commit):
         pool = MagicMock()
         connection = pool.acquire.return_value
         cursor = connection.cursor.return_value.__enter__.return_value
         cursor.fetchone.side_effect = self.mysql_row
-        store = MySQLPublication("mysql://unused", pool)
+        connection.commit.side_effect = on_commit
+        return MySQLPublication("mysql://unused", pool)
+
+    def test_publication_writer_cannot_commit_between_fence_and_promotion(self):
+        # The journal must leave the pending name while the fence is held, and may take the committed name only
+        # after MySQL acknowledges the fenced transaction.
+        self.setup_cache()
+        work = self.app.cache / "source-cache-work"
         at_commit = []
-
-        def acknowledge():
-            work = self.app.cache / "source-cache-work"
-            at_commit.extend(sorted(path.name.split("-")[0] for path in work.iterdir()))
-
-        connection.commit.side_effect = acknowledge
+        store = self.mysql_fence_store(lambda: at_commit.extend(sorted(p.name.split("-")[0] for p in work.iterdir())))
         with patch.object(self.app.store, "eviction_commit", store.eviction_commit, create=True):
             self.assertEqual(self.evict(), "evicted")
-        self.assertEqual(at_commit, ["evict"])
+        self.assertEqual(at_commit, ["acking"])
         self.assertFalse(self.directory.exists())
+
+    def test_process_death_before_acknowledgement_is_recovered_not_deleted(self):
+        # Death after the fenced rename but before MySQL acknowledges: startup recovery must restore the source,
+        # never finish the deletion.
+        self.setup_cache()
+        inode = self.directory.stat().st_ino
+        cache = self.app.source_cache
+
+        class Died(BaseException):
+            pass
+
+        def die():
+            raise Died()
+
+        store = self.mysql_fence_store(die)
+        with (patch.object(self.app.store, "eviction_commit", store.eviction_commit, create=True),
+              patch.object(cache, "_rollback", lambda trash: None)):
+            with self.assertRaises(Died):
+                self.evict()
+        work = self.app.cache / "source-cache-work"
+        self.assertEqual([p.name.split("-")[0] for p in work.iterdir()], ["acking"])
+        self.assertFalse(self.directory.exists())
+        cache.recover()
+        self.assertEqual(self.directory.stat().st_ino, inode)
+        self.assertEqual(list(work.iterdir()), [])
+
+    def test_failed_final_rename_leaves_journal_reversible(self):
+        # If the acknowledged journal cannot take its committed name, the source is restored, not deleted.
+        self.setup_cache()
+        inode = self.directory.stat().st_ino
+        store = self.mysql_fence_store(lambda: None)
+        real_rename = Path.rename
+
+        def rename(path, target):
+            if Path(target).name.startswith("evict-v4-"):
+                raise OSError("injected rename failure")
+            return real_rename(path, target)
+
+        with (patch.object(self.app.store, "eviction_commit", store.eviction_commit, create=True),
+              patch.object(Path, "rename", rename)):
+            with self.assertRaises(OSError):
+                self.evict()
+        self.assertEqual(self.directory.stat().st_ino, inode)
+        self.assertEqual(list((self.app.cache / "source-cache-work").iterdir()), [])
 
     def test_signed_prepare_restores_during_post_rename_check(self):
         cache = self.setup_cache()

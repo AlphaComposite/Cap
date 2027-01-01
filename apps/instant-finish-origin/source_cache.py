@@ -40,6 +40,7 @@ SWEEP_SECONDS = 5 * 60
 HEX = re.compile(r"[a-f0-9]{64}")
 CACHE_ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
 PENDING_PREFIX = "pending-evict-v4-"
+ACKING_PREFIX = "acking-evict-v4-"
 TRASH_PREFIX = "evict-v4-"
 RETAINED_PREFIX = "retained-evict-v4-"
 JOURNAL = "journal.json"
@@ -542,7 +543,8 @@ class SourceCache:
             _sync(parent)
         _sync(trash)
         if conflicts:
-            trash.rename(trash.with_name(RETAINED_PREFIX + trash.name.removeprefix(PENDING_PREFIX)))
+            name = trash.name.removeprefix(PENDING_PREFIX).removeprefix(ACKING_PREFIX)
+            trash.rename(trash.with_name(RETAINED_PREFIX + name))
             print(f"source-cache rollback-conflict cache={root.name} members={','.join(conflicts)}",
                   file=sys.stderr, flush=True)
         else:
@@ -561,7 +563,7 @@ class SourceCache:
                     continue
                 trash = Path(entry.path)
                 try:
-                    if entry.name.startswith(PENDING_PREFIX):
+                    if entry.name.startswith((PENDING_PREFIX, ACKING_PREFIX)):
                         if (trash / JOURNAL).is_file():
                             self._rollback(trash)
                         else:
@@ -750,8 +752,9 @@ class SourceCache:
                 return "eligibility-unavailable", 0
             if not confirmed:
                 return "eligibility-changed", 0
-            commit = trash.with_name(TRASH_PREFIX + trash.name.removeprefix(PENDING_PREFIX))
-            promoted = False
+            suffix = trash.name.removeprefix(PENDING_PREFIX)
+            acking = trash.with_name(ACKING_PREFIX + suffix)
+            commit = trash.with_name(TRASH_PREFIX + suffix)
             try:
                 with (
                     self.app.store.eviction_commit(video_id, facts, duplicate_key) as commit_eligible,
@@ -767,15 +770,15 @@ class SourceCache:
                         return "source-changed", 0
                     if not commit_eligible or time.monotonic() >= deadline:
                         return "eligibility-changed", 0
-                    # Promote the journal while the FOR SHARE fence is held, so a publication writer cannot commit
-                    # between the eligibility read and the promotion. The fence only counts as held across the
-                    # rename if MySQL then acknowledges the transaction; otherwise the promotion is undone below.
-                    trash.rename(commit)
-                    promoted = True
+                    # Move to the acknowledging name while the FOR SHARE fence is held, so no publication change can
+                    # commit between the eligibility read and this step. Recovery still treats the acknowledging name
+                    # as reversible; only after MySQL acknowledges the fenced transaction may it become the
+                    # committed name that recovery finishes deleting.
+                    trash.rename(acking)
+                    trash = acking
             except Exception:
-                if promoted:
-                    commit.rename(trash)
                 return "eligibility-unavailable", 0
+            trash.rename(commit)
             try:
                 _sync(work)
             except OSError:
