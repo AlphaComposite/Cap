@@ -4,8 +4,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
+from threading import Event
 from unittest import mock
 
 import numpy as np
@@ -178,6 +180,70 @@ class AudioPresentationClock(unittest.TestCase):
                 self.prepare_origin(2)
         self.assert_no_timestamped_pcm()
 
+    def test_large_timestamp_jump_is_rejected_before_resampling(self) -> None:
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=gray:s=64x48:r=1:d=901",
+             "-f", "lavfi", "-i", "sine=r=96000:d=1", "-af", r"asetpts=PTS+if(gte(T\,0.5)\,900/TB\,0)",
+             "-c:v", "libx264", "-g", "1", "-bf", "0", "-c:a", "aac", "-ac", "2", str(self.source)],
+            check=True, timeout=30,
+        )
+        duration = Fraction(901)
+        self.assertIsNone(server._reject_bad_media(self.source))
+        self.assertTrue(lib_audio.has_timestamp_discontinuity(self.source, duration))
+        with mock.patch.object(lib_audio, "presentation_decode_command", wraps=lib_audio.presentation_decode_command) as command:
+            with self.assertRaisesRegex(lib_audio.AudioRejected, "timestamp gap.*8 seconds"):
+                lib_audio.prepare_presentation(self.source, decode=lib_audio.TIMESTAMPED_PCM, video_duration=duration)
+        command.assert_not_called()
+        self.assert_no_timestamped_pcm()
+
+    def test_large_leading_gap_is_rejected_in_explicit_timestamped_decode(self) -> None:
+        self.fixture(1, "asetpts=PTS+9/TB", rate=96000)
+        with self.assertRaisesRegex(lib_audio.AudioRejected, "timestamp gap.*8 seconds"):
+            lib_audio.prepare_presentation(self.source, decode=lib_audio.TIMESTAMPED_PCM, video_duration=Fraction(10))
+        self.assert_no_timestamped_pcm()
+
+    def test_waiting_strict_decode_times_out_while_legacy_runs_and_slot_recovers(self) -> None:
+        self.fixture(4, r"aselect=not(between(t\,1\,2.2))")
+        first_duration = Fraction(4)
+        waiting_duration = Fraction(5)
+        clock = lib_audio.probe_audio_clock(self.source, first_duration)
+        run = subprocess.run
+        timeout_for_duration = server.limits.timeout_for_duration
+        entered = Event()
+        release = Event()
+
+        def decode(command, *args, **kwargs):
+            if "-xerror" in command and not entered.is_set():
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("strict decode did not get released")
+                return subprocess.CompletedProcess(command, 1, b"", b"fixture decode failure")
+            return run(command, *args, **kwargs)
+
+        with (
+            mock.patch.object(lib_audio, "probe_audio_clock", return_value=clock),
+            mock.patch.object(server.limits, "timeout_for_duration", side_effect=lambda duration: (
+                0.1 if duration == waiting_duration else timeout_for_duration(duration)
+            )),
+            mock.patch.object(subprocess, "run", side_effect=decode),
+            ThreadPoolExecutor(1) as pool,
+        ):
+            decode_policy = lib_audio.TIMESTAMPED_PCM
+            first = pool.submit(lib_audio.prepare_presentation, self.source, decode=decode_policy, video_duration=first_duration)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertGreater(lib_audio.prepare_presentation(self.source)["samples"], 0)
+                self.assertFalse(first.done())
+                with self.assertRaisesRegex(server.limits.InputRejected, "timestamped PCM decode slot"):
+                    lib_audio.prepare_presentation(self.source, decode=decode_policy, video_duration=waiting_duration)
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RuntimeError, "fixture decode failure"):
+                first.result(timeout=5)
+            self.assert_no_timestamped_pcm()
+            recovered = lib_audio.prepare_presentation(self.source, decode=decode_policy, video_duration=first_duration)
+            self.assertGreater(recovered["samples"], 0)
+
     def test_audio_within_tail_uses_the_video_decode_timeout(self) -> None:
         self.fixture(2, "asetpts=PTS+if(gte(T\\,1)\\,4/TB\\,0)")
         with mock.patch.object(server.limits, "MAX_DURATION_S", 5), mock.patch.object(
@@ -189,7 +255,9 @@ class AudioPresentationClock(unittest.TestCase):
         self.assertTrue(scans.called)
         self.assertEqual({call.args[2] for call in scans.call_args_list}, {scan_timeout})
         decode_timeouts = [call.kwargs["timeout"] for call in runs.call_args_list if "-xerror" in call.args[0]]
-        self.assertEqual(decode_timeouts, [scan_timeout])
+        self.assertEqual(len(decode_timeouts), 1)
+        self.assertGreater(decode_timeouts[0], 0)
+        self.assertLessEqual(decode_timeouts[0], scan_timeout)
         pcm = lib_audio.presentation_pcm_path(self.source, lib_audio.TIMESTAMPED_PCM)
         self.assertGreater(pcm.stat().st_size, 5 * lib_audio.SR * 8)
         self.assertLessEqual(pcm.stat().st_size, (2 * lib_audio.SR + lib_audio.TAIL_SILENCE_MAX) * 8)

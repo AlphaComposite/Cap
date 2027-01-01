@@ -36,6 +36,9 @@ _PRESENTATION_AUDIO_STREAM = "0:a:0"
 _AUDIO_FRAME = re.compile(rb"\[Parsed_ashowinfo_\d+ @ [^\]]+\] n:\d+ pts:(\S+) .*? rate:(\d+) nb_samples:(\d+)")
 FRAME = 1024
 TIMESTAMPED_PCM = "packet-timestamps-v2"
+_MAX_TIMESTAMP_GAP_S = 8
+_STRICT_PCM_MAX_ALLOC = 64 * 1024 * 1024
+_STRICT_PCM_SLOT = threading.Lock()
 PRE_FRAMES = 2
 POST_FRAMES = 2
 PRE_ROLL = PRE_FRAMES * FRAME
@@ -84,6 +87,10 @@ class AudioRejected(RuntimeError):
     """Source audio is missing or its sample rate is not one we present at 48 kHz."""
 
 
+class AudioTimestampGapTooLarge(AudioRejected):
+    pass
+
+
 @dataclass(frozen=True)
 class AudioIndex:
     pts: np.ndarray
@@ -103,6 +110,7 @@ class AudioClock:
     end_sample: int
     gaps: int
     overlaps: int
+    max_gap_samples: int
 
 
 @dataclass(frozen=True)
@@ -424,7 +432,7 @@ def _probe_audio_clock(source: Path, source_sha: str, timeout: float) -> AudioCl
     rate = None
     end = 0
     previous_end = None
-    gaps = overlaps = 0
+    gaps = overlaps = max_gap = 0
     with closing(_decoded_audio_frames(source, timeout)) as frames:
         for frame in frames:
             pts, input_rate, samples = frame.groups()
@@ -435,15 +443,18 @@ def _probe_audio_clock(source: Path, source_sha: str, timeout: float) -> AudioCl
                 raise AudioRejected(f"refusing decoded audio with a variable sample rate: {source.name}")
             rate = frame_rate
             start = int(pts)
-            if previous_end is not None:
+            if previous_end is None:
+                max_gap = max(0, start)
+            else:
                 delta = start - previous_end
                 gaps += delta > FRAME
                 overlaps += delta < -FRAME
+                max_gap = max(max_gap, delta)
             previous_end = start + int(samples)
             end = max(end, previous_end)
     if rate is None:
         raise AudioRejected(f"refusing source with no decodable audio frames: {source.name}")
-    return AudioClock(codec, rate, math.ceil(Fraction(end * SR, rate)), gaps, overlaps)
+    return AudioClock(codec, rate, math.ceil(Fraction(end * SR, rate)), gaps, overlaps, max_gap)
 
 
 def has_timestamp_discontinuity(source: Path, video_duration: Fraction) -> bool:
@@ -498,7 +509,7 @@ def presentation_decode_command(source: Path, dest: str, *, max_samples: int | N
     clock = []
     sync = []
     if max_samples is not None:
-        clock = ["-xerror", "-copyts"]
+        clock = ["-xerror", "-copyts", "-max_alloc", str(_STRICT_PCM_MAX_ALLOC)]
         # Bound timestamps before resampling can expand a gap, then bound the resampled PCM itself.
         sync = [
             "-af", f"atrim=end={max_samples / SR:.9f},"
@@ -509,6 +520,19 @@ def presentation_decode_command(source: Path, dest: str, *, max_samples: int | N
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *clock, "-i", str(source),
         "-map", "0:a:0", "-vn", *sync, "-ac", "2", "-ar", str(SR), "-f", "f32le", dest,
     ]
+
+
+def _run_timestamped_pcm(command: list[str], timeout: float) -> subprocess.CompletedProcess:
+    deadline = time.monotonic() + timeout
+    if not _STRICT_PCM_SLOT.acquire(timeout=timeout):
+        raise limits.InputRejected("timeout waiting for a timestamped PCM decode slot")
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise limits.InputRejected("timeout waiting for a timestamped PCM decode slot")
+        return limits.run_cmd(command, remaining, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    finally:
+        _STRICT_PCM_SLOT.release()
 
 
 def prepare_presentation(
@@ -534,6 +558,11 @@ def prepare_presentation(
         clock = probe_audio_clock(source, video_duration)
         if clock.end_sample > max_samples:
             raise AudioRejected("decoded audio exceeds the admitted video duration plus its tail allowance")
+        if clock.max_gap_samples > clock.rate * _MAX_TIMESTAMP_GAP_S:
+            raise AudioTimestampGapTooLarge(
+                f"decoded audio timestamp gap exceeds {_MAX_TIMESTAMP_GAP_S} seconds "
+                f"({clock.max_gap_samples / clock.rate:.3f} seconds)"
+            )
         rate = clock.rate
         timeout = limits.timeout_for_duration(admitted)
     reused = _reusable_presentation(dest, meta, source_sha, decode, max_samples=max_samples)
@@ -548,12 +577,13 @@ def prepare_presentation(
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
+        command = presentation_decode_command(source, str(tmp), max_samples=max_samples)
         if max_samples is None:
-            timeout = limits.timeout_for_source(source)
-        result = subprocess.run(
-            presentation_decode_command(source, str(tmp), max_samples=max_samples),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=timeout,
-        )
+            result = subprocess.run(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
+            )
+        else:
+            result = _run_timestamped_pcm(command, timeout)
         if result.returncode or (max_samples is not None and result.stderr):
             raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
         private(tmp)
