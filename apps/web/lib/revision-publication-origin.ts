@@ -6,7 +6,10 @@ import {
 	ORIGIN_SERVICE_HEADER,
 	signInternalServiceRequest,
 } from "@/lib/revision-media-token";
-import { sha256Hex } from "@/lib/revision-publication-metadata";
+import {
+	RevisionPublicationError,
+	sha256Hex,
+} from "@/lib/revision-publication-metadata";
 
 export const INTERNAL_TOKEN_HEADER = ORIGIN_SERVICE_HEADER;
 // Origin's immutable media plan, not the web intent profile's version.
@@ -187,6 +190,18 @@ export type OriginClient = {
 		headers: Headers;
 		body: ReadableStream<Uint8Array> | null;
 	}>;
+	streamSourceMezz?(input: {
+		videoId: string;
+		sourceKey: string;
+		sha256: string;
+		a1Digest: string;
+		name: string;
+		signal: AbortSignal;
+	}): Promise<{
+		status: number;
+		headers: Headers;
+		body: ReadableStream<Uint8Array> | null;
+	}>;
 	writeCaptions?(input: {
 		videoId: string;
 		revisionId: string;
@@ -255,6 +270,19 @@ async function signedFetch(
 	});
 }
 
+async function checkSourceRestore(response: {
+	status: number;
+	text(): Promise<string>;
+}) {
+	if (response.status !== 503) return;
+	const body = await response.text();
+	if (body.includes('"source_cache_restore_unavailable"'))
+		throw new RevisionPublicationError(
+			503,
+			"The recording source could not be restored. Try again shortly.",
+		);
+}
+
 export function httpOriginClient(signal?: AbortSignal): OriginClient {
 	return {
 		signal,
@@ -263,6 +291,7 @@ export function httpOriginClient(signal?: AbortSignal): OriginClient {
 			const encoded = JSON.stringify(body);
 			const response = await signedFetch(path, "POST", encoded, signal);
 			if (!response.ok) {
+				await checkSourceRestore(response);
 				throw new Error(`Revision prepare failed with HTTP ${response.status}`);
 			}
 			const attestationBody = await response.text();
@@ -304,6 +333,7 @@ export function httpOriginClient(signal?: AbortSignal): OriginClient {
 			const encoded = JSON.stringify(body);
 			const response = await signedFetch(path, "POST", encoded, signal);
 			if (!response.ok) {
+				await checkSourceRestore(response);
 				throw new Error(`Frame selection failed with HTTP ${response.status}`);
 			}
 			const payload = (await response.json()) as unknown;
@@ -374,6 +404,15 @@ export function httpOriginClient(signal?: AbortSignal): OriginClient {
 				body: response.body as ReadableStream<Uint8Array> | null,
 			};
 		},
+		async streamSourceMezz(input) {
+			const path = `/internal/sources/${encodeURIComponent(input.videoId)}/mezz/${originSourceId(input.sourceKey)}/${encodeURIComponent(input.sha256)}/${encodeURIComponent(input.a1Digest)}/${encodeURIComponent(input.name)}`;
+			const response = await signedFetch(path, "GET", "", input.signal, false);
+			return {
+				status: response.status,
+				headers: new Headers([...response.headers]),
+				body: response.body as ReadableStream<Uint8Array> | null,
+			};
+		},
 		async writeCaptions(input) {
 			const path = `/internal/revisions/${input.revisionId}/captions`;
 			const encoded = JSON.stringify(input);
@@ -406,6 +445,7 @@ export async function prepareSourceOnEditorOpen(input: {
 	} satisfies SourcePrepareBody);
 	const response = await signedFetch(path, "POST", encoded);
 	if (!response.ok) {
+		await checkSourceRestore(response);
 		throw new Error(`Source prepare failed with HTTP ${response.status}`);
 	}
 	const payload = (await response.json()) as Partial<SourcePrepareResult>;

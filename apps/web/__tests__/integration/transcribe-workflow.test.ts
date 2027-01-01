@@ -78,6 +78,7 @@ const state = vi.hoisted(() => ({
 	queries: [] as string[],
 	transaction: Promise.resolve() as Promise<unknown>,
 	afterCommit: null as null | (() => void),
+	abortTransaction: null as null | (() => void),
 }));
 
 vi.mock("@cap/env", () => ({
@@ -173,12 +174,28 @@ vi.mock("@cap/database", () => ({
 		},
 		transaction: async (run: (tx: unknown) => Promise<unknown>) => {
 			const { db } = await import("@cap/database");
+			const released = Promise.withResolvers<void>();
 			const pending = state.transaction.then(async () => {
-				const result = await run(db());
-				state.afterCommit?.();
-				return result;
+				const previousClaim = state.claim;
+				let aborted = false;
+				const abort = () => {
+					aborted = true;
+					state.claim = previousClaim;
+					released.resolve();
+				};
+				state.abortTransaction = abort;
+				try {
+					const result = await run(db());
+					if (aborted) throw new Error("DB session terminated before commit");
+					state.afterCommit?.();
+					return result;
+				} finally {
+					if (state.abortTransaction === abort) state.abortTransaction = null;
+				}
 			});
-			state.transaction = pending.catch(() => {});
+			state.transaction = Promise.race([pending, released.promise]).catch(
+				() => {},
+			);
 			return pending;
 		},
 		select: () => {
@@ -333,8 +350,7 @@ vi.mock("@/lib/video-storage", () => ({
 vi.mock("@/lib/media-client", () => ({
 	isMediaServerConfigured: () => true,
 	probeVideoViaMediaServer: mocks.probeVideo,
-	extractAudioViaMediaServer: async () =>
-		state.realHttp ? state.audio : Buffer.alloc(8),
+	extractAudioViaMediaServer: async () => state.audio,
 	checkHasAudioTrackViaMediaServer: async () => true,
 }));
 
@@ -487,11 +503,12 @@ async function providerStandIn(failure = "") {
 				server.close((error) => (error ? reject(error) : resolve())),
 			);
 			state.realHttp = false;
+			state.audio = Buffer.alloc(8);
 		},
 	};
 }
 
-async function speakerSubmitBinding() {
+async function speakerSubmitBinding(legacyAudio = false) {
 	const {
 		bindSpeakerLabelAudio,
 		loadSpeakerLabelSource,
@@ -503,6 +520,9 @@ async function speakerSubmitBinding() {
 	);
 	const source = await loadSpeakerLabelSource("video-123", "user-456");
 	await bindSpeakerLabelAudio(source, reservation.token, Buffer.alloc(8), 4);
+	if (legacyAudio && state.claim?.audio) {
+		Reflect.deleteProperty(state.claim.audio as object, "objectKey");
+	}
 	return [source, reservation.token] as const;
 }
 
@@ -558,10 +578,11 @@ async function stepRuntime(loseCompletion = false) {
 			name: string,
 			fn: Parameters<typeof registerStepFunction>[1],
 			args: unknown[],
+			attempt = 0,
 		) {
 			registerStepFunction(name, fn);
 			steps.set(name, {
-				attempt: 0,
+				attempt,
 				input: await dehydrateStepArguments({ args }, "test-run", undefined),
 				startedAt: new Date(),
 				status: "pending",
@@ -606,6 +627,7 @@ describe("transcribeVideoWorkflow", () => {
 	beforeEach(() => {
 		mocks.updates.length = 0;
 		state.realHttp = false;
+		state.audio = Buffer.alloc(8);
 		videoRow.transcriptionStatus = "PROCESSING";
 		videoRow.ownerId = "user-456";
 		videoRow.bucket = null;
@@ -630,6 +652,7 @@ describe("transcribeVideoWorkflow", () => {
 		state.queries = [];
 		state.transaction = Promise.resolve();
 		state.afterCommit = null;
+		state.abortTransaction = null;
 		mocks.waitUntilReady.mockReset();
 		mocks.probeVideo.mockReset();
 		mocks.probeVideo.mockResolvedValue({ audioCodec: "aac" });
@@ -1187,21 +1210,21 @@ describe("transcribeVideoWorkflow", () => {
 				String(key).includes("transcription"),
 			),
 		).toEqual([]);
-		expect(
-			mocks.deleteObject.mock.calls.every(([key]) =>
-				String(key).endsWith(
-					state.speakerLabels ? "audio-temp-speaker.mp3" : "audio-temp.mp3",
-				),
-			),
-		).toBe(true);
+		const key = state.speakerLabels
+			? `private/source/video-123/audio-temp-speaker/${state.claim?.token}.mp3`
+			: "user-456/video-123/audio-temp.mp3";
+		expect(mocks.deleteObject.mock.calls).toEqual(
+			path === "null extraction" ? [] : [[key]],
+		);
 	});
 
 	it.each(["http", "network", "body"])(
 		"the installed handler retries known pre-provider %s failure under the same reservation",
 		async (failure) => {
 			const runtime = await stepRuntime();
-			const { submitSpeakerLabeledTranscription, transcribeVideoWorkflow } =
-				await import("@/workflows/transcribe");
+			const { submitSpeakerLabeledTranscription } = await import(
+				"@/workflows/transcribe"
+			);
 			const binding = await speakerSubmitBinding();
 			const reservation = structuredClone(state.claim);
 			vi.mocked(fetch).mockImplementationOnce(async () => {
@@ -1221,13 +1244,6 @@ describe("transcribeVideoWorkflow", () => {
 			expect(await runtime.deliver("submit")).toEqual({ timeoutSeconds: 1 });
 			expect(state.claim).toEqual(reservation);
 			expect(mocks.submit).not.toHaveBeenCalled();
-			await expect(
-				transcribeVideoWorkflow({
-					videoId: videoRow.id,
-					userId: videoRow.ownerId,
-					aiGenerationEnabled: false,
-				}),
-			).rejects.toThrow("outcome unknown");
 			mocks.submit.mockImplementationOnce(async () => {
 				expect(state.claim).toMatchObject({
 					state: "submitting",
@@ -1242,7 +1258,7 @@ describe("transcribeVideoWorkflow", () => {
 		},
 	);
 
-	it("leaves a known failed audio GET reserved and refuses a fresh workflow takeover", async () => {
+	it("allows a fresh workflow to recover a known failed audio GET", async () => {
 		state.speakerLabels = true;
 		const fetcher = vi.mocked(fetch).getMockImplementation();
 		vi.mocked(fetch).mockImplementation(async (url, options) => {
@@ -1262,13 +1278,16 @@ describe("transcribeVideoWorkflow", () => {
 			"audio is unavailable",
 		);
 		expect(state.claim?.state).toBe("reserved");
-		const reservation = structuredClone(state.claim);
-		state.speakerLabels = false;
-		await expect(transcribeVideoWorkflow(payload)).rejects.toThrow(
-			"outcome unknown",
-		);
-		expect(state.claim).toEqual(reservation);
+		const oldToken = state.claim?.token;
 		expect(mocks.submit).not.toHaveBeenCalled();
+		state.speakerLabels = false;
+		if (!fetcher) throw new Error("Missing fetch mock");
+		vi.mocked(fetch).mockImplementation(fetcher);
+		await expect(transcribeVideoWorkflow(payload)).resolves.toMatchObject({
+			success: true,
+		});
+		expect(state.claim?.token).not.toBe(oldToken);
+		expect(mocks.submit).toHaveBeenCalledOnce();
 		expect(mocks.transcribe).not.toHaveBeenCalled();
 	});
 
@@ -1487,23 +1506,151 @@ describe("transcribeVideoWorkflow", () => {
 			userId: "user-456",
 			aiGenerationEnabled: false,
 		};
-		let competingError: unknown;
-		vi.mocked(fetch).mockImplementationOnce(async () => {
-			state.speakerLabels = false;
-			try {
-				await transcribeVideoWorkflow(payload);
-			} catch (error) {
-				competingError = error;
+		const oldRunReading = Promise.withResolvers<void>();
+		const resumeOldRun = Promise.withResolvers<void>();
+		const fetcher = vi.mocked(fetch).getMockImplementation();
+		if (!fetcher) throw new Error("Missing fetch mock");
+		let reading = false;
+		let oldAudioKey: unknown;
+		vi.mocked(fetch).mockImplementation(async (url, options) => {
+			if (url === "https://storage.test/object" && !options) {
+				if (reading) {
+					resumeOldRun.resolve();
+					expect(await staleResult).toMatchObject({
+						message: expect.stringContaining("reservation changed"),
+					});
+					expect(mocks.deleteObject).toHaveBeenCalledExactlyOnceWith(
+						oldAudioKey,
+					);
+					expect(oldAudioKey).not.toBe(
+						mocks.getInternalSignedObjectUrl.mock.lastCall?.[0],
+					);
+					expect(videoRow.transcriptionStatus).toBe("PROCESSING");
+				} else {
+					reading = true;
+					oldAudioKey = mocks.getInternalSignedObjectUrl.mock.lastCall?.[0];
+					oldRunReading.resolve();
+					await resumeOldRun.promise;
+				}
 			}
-			return new Response("audio");
+			return fetcher(url, options);
 		});
-		await transcribeVideoWorkflow(payload);
+		const staleResult = transcribeVideoWorkflow(payload).catch(
+			(error: unknown) => error,
+		);
+		await oldRunReading.promise;
+		state.speakerLabels = false;
+		try {
+			await expect(transcribeVideoWorkflow(payload)).resolves.toMatchObject({
+				success: true,
+			});
+		} finally {
+			resumeOldRun.resolve();
+		}
 		expect(mocks.transcribe).not.toHaveBeenCalled();
 		expect(mocks.submit).toHaveBeenCalledOnce();
-		expect(competingError).toMatchObject({
-			message: expect.stringContaining("outcome unknown"),
-		});
+		expect(mocks.deleteObject).toHaveBeenCalledTimes(2);
 	});
+
+	it.each(["put", "delete"])(
+		"isolates the adopter's audio from a pending old %s",
+		async (operation) => {
+			state.speakerLabels = true;
+			const { transcribeVideoWorkflow } = await import(
+				"@/workflows/transcribe"
+			);
+			const payload = {
+				videoId: videoRow.id,
+				userId: videoRow.ownerId,
+				aiGenerationEnabled: false,
+			};
+			const oldStorageEntered = Promise.withResolvers<void>();
+			const resumeOldStorage = Promise.withResolvers<void>();
+			const oldStorageFinished = Promise.withResolvers<void>();
+			const newReadEntered = Promise.withResolvers<string>();
+			const resumeNewRead = Promise.withResolvers<void>();
+			const objects = new Map<string, Buffer>();
+			let oldKey: string | undefined;
+			const pauseOldStorage = async (key: string, write: () => void) => {
+				oldKey = key;
+				oldStorageEntered.resolve();
+				await resumeOldStorage.promise;
+				write();
+				oldStorageFinished.resolve();
+			};
+			mocks.putObject.mockImplementation((key: string, value: Buffer) => {
+				if (!key.endsWith(".mp3")) return pipeValue(undefined);
+				if (operation === "put" && oldKey === undefined)
+					return pipeValue(
+						pauseOldStorage(key, () => {
+							objects.set(key, value);
+						}),
+					);
+				objects.set(key, value);
+				return pipeValue(undefined);
+			});
+			mocks.deleteObject.mockImplementation((key: string) => {
+				if (operation === "delete" && oldKey === undefined)
+					return pipeValue(
+						pauseOldStorage(key, () => {
+							objects.delete(key);
+						}),
+					);
+				objects.delete(key);
+				return pipeValue(undefined);
+			});
+			mocks.getInternalSignedObjectUrl.mockImplementation((key: string) =>
+				pipeValue(`https://storage.test/${key}`),
+			);
+			const fetcher = vi.mocked(fetch).getMockImplementation();
+			if (!fetcher) throw new Error("Missing fetch mock");
+			let rejectOldRead = operation === "delete";
+			vi.mocked(fetch).mockImplementation(async (url, options) => {
+				if (
+					options ||
+					typeof url !== "string" ||
+					!url.startsWith("https://storage.test/")
+				)
+					return fetcher(url, options);
+				if (rejectOldRead) {
+					rejectOldRead = false;
+					return new Response(null, { status: 503 });
+				}
+				const key = new URL(url).pathname.slice(1);
+				newReadEntered.resolve(key);
+				await resumeNewRead.promise;
+				const value = objects.get(key);
+				return value
+					? new Response(new Uint8Array(value))
+					: new Response(null, { status: 404 });
+			});
+			const oldRun = transcribeVideoWorkflow(payload).catch(
+				(error: unknown) => error,
+			);
+			await oldStorageEntered.promise;
+			const oldToken = state.claim?.token;
+			const abort = state.abortTransaction;
+			if (operation === "put") expect(abort).not.toBeNull();
+			abort?.();
+			state.audio = Buffer.alloc(8, 1);
+			const adopter = transcribeVideoWorkflow(payload).catch(
+				(error: unknown) => error,
+			);
+			const newKey = await newReadEntered.promise;
+			resumeOldStorage.resolve();
+			await oldStorageFinished.promise;
+			resumeNewRead.resolve();
+			const outcome = await adopter;
+			await oldRun;
+			expect(state.claim?.token).not.toBe(oldToken);
+			expect.soft(outcome).toHaveProperty("success", true);
+			expect.soft(mocks.submit).toHaveBeenCalledOnce();
+			expect.soft(videoRow.transcriptionStatus).toBe("COMPLETE");
+			expect.soft(newKey).not.toBe(oldKey);
+			expect(state.claim?.http).toMatchObject({ audio: { objectKey: newKey } });
+			expect(objects.size).toBe(0);
+		},
+	);
 
 	it("a rejected retry cannot prevent the speaker owner from marking NO_AUDIO", async () => {
 		state.speakerLabels = true;
@@ -1513,12 +1660,13 @@ describe("transcribeVideoWorkflow", () => {
 			userId: videoRow.ownerId,
 			aiGenerationEnabled: false,
 		};
-		vi.mocked(fetch).mockImplementationOnce(async () => {
+		mocks.submit.mockImplementationOnce(async () => {
 			state.speakerLabels = false;
 			await expect(transcribeVideoWorkflow(payload)).rejects.toThrow(
 				"outcome unknown",
 			);
-			return new Response("audio");
+			expect(videoRow.transcriptionStatus).toBe("PROCESSING");
+			return { id: "labeled-job" };
 		});
 		mocks.waitUntilReady.mockResolvedValueOnce({
 			id: "labeled-job",
@@ -1890,28 +2038,161 @@ describe("transcribeVideoWorkflow", () => {
 		expect(mocks.waitUntilReady).toHaveBeenCalledOnce();
 	});
 
-	it("the installed handler waits for source preservation without a paid call", async () => {
+	it("replays a four-argument cleanup without deleting the adopter's audio", async () => {
+		const { cleanupTempAudio, transcribeVideoWorkflow } = await import(
+			"@/workflows/transcribe"
+		);
+		await speakerSubmitBinding();
+		const runtime = await stepRuntime();
+		await runtime.register("legacy-cleanup", cleanupTempAudio, [
+			videoRow.id,
+			videoRow.ownerId,
+			videoRow,
+			"audio-temp-speaker.mp3",
+		]);
+		const fetcher = vi.mocked(fetch).getMockImplementation();
+		if (!fetcher) throw new Error("Missing fetch mock");
+		vi.mocked(fetch).mockImplementation(async (url, options) => {
+			if (url !== "https://storage.test/object" || options)
+				return fetcher(url, options);
+			const audioKey = mocks.getInternalSignedObjectUrl.mock.lastCall?.[0];
+			await runtime.deliver("legacy-cleanup");
+			expect(mocks.deleteObject).toHaveBeenCalledExactlyOnceWith(
+				"private/source/video-123/audio-temp-speaker.mp3",
+			);
+			return mocks.deleteObject.mock.calls.some(([key]) => key === audioKey)
+				? new Response(null, { status: 404 })
+				: fetcher(url, options);
+		});
+		await expect(
+			transcribeVideoWorkflow({
+				videoId: videoRow.id,
+				userId: videoRow.ownerId,
+				aiGenerationEnabled: false,
+			}),
+		).resolves.toHaveProperty("success", true);
+		expect(mocks.submit).toHaveBeenCalledOnce();
+	});
+
+	describe.each(["NO_AUDIO", "ERROR"] as const)(
+		"queued tokenless %s",
+		(status) => {
+			it.each(["no claim", "reserved", "accepted", "adopted then accepted"])(
+				"applies the status with %s",
+				async (claimState) => {
+					const { reserveSpeakerLabelRecording } = await import(
+						"@/lib/speaker-label-claim"
+					);
+					const steps = await import("@/workflows/transcribe");
+					if (
+						claimState === "reserved" ||
+						claimState === "adopted then accepted"
+					) {
+						await reserveSpeakerLabelRecording(videoRow, "auto");
+					}
+					if (
+						claimState === "accepted" ||
+						claimState === "adopted then accepted"
+					) {
+						await steps.submitSpeakerLabeledTranscription(
+							"https://storage.test/audio",
+							"auto",
+							...(await speakerSubmitBinding(claimState === "accepted")),
+						);
+						expect(state.claim).toMatchObject({
+							state: "accepted",
+							transcriptId: "labeled-job",
+						});
+					}
+					const runtime = await stepRuntime();
+					const step =
+						status === "NO_AUDIO" ? steps.markNoAudio : steps.markError;
+					await runtime.register("legacy-status", step, [videoRow.id]);
+					await runtime.deliver("legacy-status");
+					expect(runtime.events.map(({ eventType }) => eventType)).toEqual([
+						"step_started",
+						"step_completed",
+					]);
+					expect(videoRow.transcriptionStatus).toBe(status);
+					expect(state.claim?.adopted).toBe(
+						claimState === "adopted then accepted" ? true : undefined,
+					);
+				},
+			);
+
+			it("preserves PROCESSING after adoption", async () => {
+				const { loadSpeakerLabelClaim, reserveSpeakerLabelRecording } =
+					await import("@/lib/speaker-label-claim");
+				const { markNoAudio, markError } = await import(
+					"@/workflows/transcribe"
+				);
+				const step = status === "NO_AUDIO" ? markNoAudio : markError;
+				const runtime = await stepRuntime();
+				const [, oldToken] = await speakerSubmitBinding();
+				await runtime.register("legacy-status", step, [videoRow.id]);
+				const { claim } = await reserveSpeakerLabelRecording(videoRow, "auto");
+				expect(claim.token).not.toBe(oldToken);
+				await runtime.deliver("legacy-status");
+				await step(videoRow.id, oldToken);
+				expect(videoRow.transcriptionStatus).toBe("PROCESSING");
+				expect(mocks.updates).toHaveLength(0);
+				await step(videoRow.id, claim.token);
+				expect(videoRow.transcriptionStatus).toBe(status);
+				expect(await loadSpeakerLabelClaim(videoRow.id)).toMatchObject({
+					adopted: true,
+					token: claim.token,
+				});
+			});
+		},
+	);
+
+	it.each([4, 47])(
+		"completes the legacy readiness step with %i recorded attempts",
+		async (attempt) => {
+			const runtime = await stepRuntime();
+			const { prepareSpeakerLabelSource } = await import(
+				"@/workflows/transcribe"
+			);
+			const stepId =
+				"step//./apps/web/workflows/transcribe//prepareSpeakerLabelSource";
+			await runtime.register(
+				stepId,
+				prepareSpeakerLabelSource,
+				[videoRow.id, videoRow.ownerId, videoRow],
+				attempt,
+			);
+			await runtime.deliver(stepId);
+			expect(runtime.events.map(({ eventType }) => eventType)).toEqual([
+				"step_started",
+				"step_completed",
+			]);
+			expect(await runtime.result(stepId)).toMatchObject({
+				sourceKey: state.sourceKey,
+			});
+		},
+	);
+
+	it("the installed handler completes each source readiness check", async () => {
 		const runtime = await stepRuntime();
 		const { prepareSpeakerLabelSource } = await import(
 			"@/workflows/transcribe"
 		);
 		state.sourceKey = null;
-		await runtime.register("source", prepareSpeakerLabelSource, [
-			"video-123",
-			"user-456",
-			videoRow,
-		]);
-		expect(await runtime.deliver("source")).toMatchObject({
-			timeoutSeconds: expect.any(Number),
-		});
+		const args = ["video-123", "user-456", videoRow];
+		await runtime.register("pending-source", prepareSpeakerLabelSource, args);
+		await runtime.deliver("pending-source");
+		expect(await runtime.result("pending-source")).toBeNull();
+		expect(
+			runtime.events.some((event) => event.eventType === "step_retrying"),
+		).toBe(false);
 		expect(mocks.submit).not.toHaveBeenCalled();
 		state.sourceKey = "private/source/video-123/original";
 		state.uploadPhase = null;
-		await runtime.deliver("source");
-		expect(await runtime.result("source")).toMatchObject({
+		await runtime.register("ready-source", prepareSpeakerLabelSource, args);
+		await runtime.deliver("ready-source");
+		expect(await runtime.result("ready-source")).toMatchObject({
 			sourceKey: state.sourceKey,
 		});
-		expect(prepareSpeakerLabelSource.maxRetries).toBe(60);
 	});
 
 	it("holds a competing submit while the first provider outcome is unknown", async () => {
@@ -1993,12 +2274,13 @@ describe("transcribeVideoWorkflow", () => {
 		await expect(transcribeVideoWorkflow(payload)).rejects.toThrow(
 			"submission marker write outage",
 		);
+		expect(mocks.submit).not.toHaveBeenCalled();
 		state.failTransition = false;
 		state.speakerLabels = false;
-		await expect(transcribeVideoWorkflow(payload)).rejects.toThrow(
-			"outcome unknown",
-		);
-		expect(mocks.submit).not.toHaveBeenCalled();
+		await expect(transcribeVideoWorkflow(payload)).resolves.toMatchObject({
+			success: true,
+		});
+		expect(mocks.submit).toHaveBeenCalledOnce();
 		expect(mocks.transcribe).not.toHaveBeenCalled();
 	});
 
@@ -2088,7 +2370,7 @@ describe("transcribeVideoWorkflow", () => {
 				aiGenerationEnabled: false,
 			};
 			await transcribeVideoWorkflow(payload);
-			const key = "private/source/video-123/audio-temp-speaker.mp3";
+			const key = `private/source/video-123/audio-temp-speaker/${state.claim?.token}.mp3`;
 
 			vi.stubEnv("CAP_INSTANT_FINISH_OWNERS", listed ? "" : videoRow.ownerId);
 			state.speakerLabels = false;
@@ -2112,15 +2394,19 @@ describe("transcribeVideoWorkflow", () => {
 		},
 	);
 
-	it.each([false, true])(
-		"cleans only bound speaker audio when resuming an accepted ID after a crash (bucket changed=%s)",
-		async (changed) => {
+	it.each([
+		{ changed: false, legacyAudio: false },
+		{ changed: true, legacyAudio: false },
+		{ changed: false, legacyAudio: true },
+	])(
+		"cleans only bound speaker audio after a crash (bucket changed=$changed, legacy audio=$legacyAudio)",
+		async ({ changed, legacyAudio }) => {
 			const { submitSpeakerLabeledTranscription, transcribeVideoWorkflow } =
 				await import("@/workflows/transcribe");
 			await submitSpeakerLabeledTranscription(
 				"https://storage.test/audio",
 				"auto",
-				...(await speakerSubmitBinding()),
+				...(await speakerSubmitBinding(legacyAudio)),
 			);
 			expect(mocks.deleteObject).not.toHaveBeenCalled();
 			if (changed) videoRow.bucket = "other-bucket";
@@ -2138,7 +2424,9 @@ describe("transcribeVideoWorkflow", () => {
 			await resumed;
 			expect(videoRow.transcriptionStatus).toBe("COMPLETE");
 			expect(mocks.deleteObject).toHaveBeenCalledExactlyOnceWith(
-				"private/source/video-123/audio-temp-speaker.mp3",
+				legacyAudio
+					? "private/source/video-123/audio-temp-speaker.mp3"
+					: `private/source/video-123/audio-temp-speaker/${state.claim?.token}.mp3`,
 			);
 			expect(mocks.getInternalSignedObjectUrl).not.toHaveBeenCalled();
 			expect(mocks.submit).toHaveBeenCalledOnce();
@@ -2211,7 +2499,7 @@ describe("transcribeVideoWorkflow", () => {
 			} else {
 				await expect(resumed).resolves.toMatchObject({ success: true });
 				expect(mocks.deleteObject).toHaveBeenCalledExactlyOnceWith(
-					"private/source/video-123/audio-temp-speaker.mp3",
+					`private/source/video-123/audio-temp-speaker/${state.claim?.token}.mp3`,
 				);
 			}
 			expect(videoRow.transcriptionStatus).toBe("COMPLETE");

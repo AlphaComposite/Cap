@@ -56,11 +56,14 @@ def main():
     env["CAP_WORKER_POLL_MS"] = str(worker["poll_ms"])
     program = '''
 const {db}=await import("@cap/database");
+const {createDurableMezzSweep}=await import("./lib/durable-mezz.ts");
 const {httpOriginClient}=await import("./lib/revision-publication-origin.ts");
 const {startRevisionReadbackWorker}=await import("./lib/revision-publication.ts");
 const {reconcileOriginReadPolicy}=await import("./lib/instant-finish-source-relocate.ts");
 const database=db();
-const worker=startRevisionReadbackWorker({database,origin:httpOriginClient(),pollMs:Number(process.env.CAP_WORKER_POLL_MS),onTick:async()=>{await reconcileOriginReadPolicy(database);}});
+const origin=httpOriginClient();
+const sweepMezz=createDurableMezzSweep(database,origin);
+const worker=startRevisionReadbackWorker({database,origin,pollMs:Number(process.env.CAP_WORKER_POLL_MS),onTick:async()=>{void sweepMezz();await reconcileOriginReadPolicy(database);}});
 console.log("CAP_EXTERNAL_REVISION_WORKER_STARTED");
 for(const signal of ["SIGTERM","SIGINT"])process.on(signal,()=>{worker.stop();process.exit(0);});
 '''

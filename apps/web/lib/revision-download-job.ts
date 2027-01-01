@@ -96,6 +96,7 @@ export function planDownloadAttempt(input: {
 
 const DOWNLOAD_FAILURE_MESSAGES = new Set([
 	"ArtifactStreamUnavailable",
+	"DownloadChecksumMismatch",
 	"DownloadHeadMismatch",
 	"DownloadIdentityMismatch",
 	"DownloadLengthMismatch",
@@ -125,6 +126,9 @@ const DOWNLOAD_FAILURE_MESSAGES = new Set([
 	"HlsSizeInvalid",
 	"HlsStreamUnavailable",
 	"HlsThumbnailChanged",
+	"OriginMezzSnapshotMismatch",
+	"OriginMezzStreamUnavailable",
+	"OriginMezzUnavailable",
 ]);
 
 export function downloadFailureClass(error: unknown): string {

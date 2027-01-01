@@ -21,7 +21,7 @@ import {
 import { AssemblyAI } from "assemblyai";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Either, Option, Schema } from "effect";
-import { FatalError } from "workflow";
+import { FatalError, sleep } from "workflow";
 import { start } from "workflow/api";
 import { getAssemblyAITranscriptionOptions } from "@/lib/assemblyai";
 import {
@@ -58,11 +58,11 @@ import {
 	assertNoSpeakerLabelClaim,
 	assertSpeakerLabelSource,
 	bindSpeakerLabelAudio,
+	findSpeakerLabelSource,
 	hasLegacyTranscriptAdmission,
 	isSpeakerLabelCanary,
 	isSpeakerLabelCompletedSource,
 	loadSpeakerLabelClaim,
-	loadSpeakerLabelSource,
 	persistSpeakerLabelId,
 	pollSpeakerLabelTranscript,
 	reserveSpeakerLabelHttpSubmit,
@@ -73,6 +73,7 @@ import {
 } from "@/lib/speaker-label-claim";
 import { SPEAKER_LABEL_TEMP_AUDIO_FILENAME } from "@/lib/transcribe-constants";
 import {
+	speakerLabelTempAudioKey,
 	transcribeSourceCandidateKeys,
 	transcribeTempAudioKey,
 } from "@/lib/transcribe-source";
@@ -99,6 +100,7 @@ interface VideoData {
 	speakerLabelCompleted?: boolean;
 	speakerLabelTranscriptId?: string;
 	speakerLabelReservationToken?: string;
+	speakerLabelAcceptedAudioToken?: string;
 }
 
 interface BackfillEditTranscriptPayload {
@@ -108,6 +110,7 @@ interface BackfillEditTranscriptPayload {
 }
 
 const EDIT_TRANSCRIPT_TEMP_AUDIO_FILENAME = "audio-edit-transcript-v3-temp.mp3";
+const SPEAKER_LABEL_SOURCE_WAIT_MS = 6 * 60 * 60 * 1000;
 
 interface TranscriptionArtifacts {
 	vtt: string;
@@ -126,7 +129,7 @@ export async function transcribeVideoWorkflow(
 	try {
 		videoData = await validateVideo(videoId, userId, payload.earlyFromSegments);
 	} catch (error) {
-		await markError(videoId);
+		await markError(videoId, undefined, undefined, { requireUnclaimed: true });
 		throw error;
 	}
 
@@ -138,6 +141,7 @@ export async function transcribeVideoWorkflow(
 				userId,
 				videoData.video,
 				SPEAKER_LABEL_TEMP_AUDIO_FILENAME,
+				videoData.speakerLabelAcceptedAudioToken,
 			);
 		}
 		return {
@@ -157,6 +161,9 @@ export async function transcribeVideoWorkflow(
 			: undefined;
 	const ownsTempAudio =
 		!videoData.speakerLabels || tempAudioFilename !== undefined;
+	const reservationToken = videoData.speakerLabelReservationToken;
+	const cleanupToken =
+		reservationToken ?? videoData.speakerLabelAcceptedAudioToken;
 
 	try {
 		if (videoData.speakerLabelTranscriptId) {
@@ -172,7 +179,7 @@ export async function transcribeVideoWorkflow(
 			);
 		} else {
 			const speakerLabelSource = videoData.speakerLabels
-				? await prepareSpeakerLabelSource(videoId, userId, videoData.video)
+				? await waitForSpeakerLabelSource(videoId, userId, videoData.video)
 				: undefined;
 			let audioUrl: string | null;
 			let videoDurationMs = Math.max(0, (videoData.video.duration ?? 0) * 1000);
@@ -185,7 +192,9 @@ export async function transcribeVideoWorkflow(
 				);
 
 				if (segments.status === "no-audio") {
-					await markNoAudio(videoId);
+					await markNoAudio(videoId, undefined, undefined, {
+						requireUnclaimed: true,
+					});
 					return {
 						success: true,
 						message: "Video has no audio track - skipped transcription",
@@ -229,7 +238,9 @@ export async function transcribeVideoWorkflow(
 			}
 
 			if (!audioUrl) {
-				await markNoAudio(videoId);
+				await markNoAudio(videoId, reservationToken, undefined, {
+					requireUnclaimed: true,
+				});
 				return {
 					success: true,
 					message: "Video has no audio track - skipped transcription",
@@ -265,13 +276,19 @@ export async function transcribeVideoWorkflow(
 			typeof error.message === "string" &&
 			error.message.toLowerCase().includes("no spoken audio")
 		) {
-			await markNoAudio(videoId);
+			await markNoAudio(
+				videoId,
+				reservationToken,
+				videoData.speakerLabelTranscriptId,
+				{ requireUnclaimed: true },
+			);
 			if (ownsTempAudio)
 				await cleanupTempAudio(
 					videoId,
 					userId,
 					videoData.video,
 					tempAudioFilename,
+					cleanupToken,
 				);
 			return {
 				success: true,
@@ -281,8 +298,9 @@ export async function transcribeVideoWorkflow(
 
 		await markError(
 			videoId,
-			videoData.speakerLabelReservationToken,
+			reservationToken,
 			videoData.speakerLabelTranscriptId,
+			{ requireUnclaimed: true },
 		);
 		if (ownsTempAudio)
 			await cleanupTempAudio(
@@ -290,12 +308,19 @@ export async function transcribeVideoWorkflow(
 				userId,
 				videoData.video,
 				tempAudioFilename,
+				cleanupToken,
 			);
 		throw error;
 	}
 
 	if (ownsTempAudio)
-		await cleanupTempAudio(videoId, userId, videoData.video, tempAudioFilename);
+		await cleanupTempAudio(
+			videoId,
+			userId,
+			videoData.video,
+			tempAudioFilename,
+			cleanupToken,
+		);
 
 	if (aiGenerationEnabled) {
 		await queueAiGeneration(videoId, userId);
@@ -458,25 +483,46 @@ async function validateVideo(
 		speakerLabelTranscriptId: existingClaim?.transcriptId,
 		speakerLabelReservationToken:
 			existingClaim?.state === "reserved" ? existingClaim.token : undefined,
+		speakerLabelAcceptedAudioToken:
+			existingClaim?.state === "accepted" && existingClaim.http?.audio.objectKey
+				? existingClaim.token
+				: undefined,
 	};
+}
+
+async function waitForSpeakerLabelSource(
+	videoId: string,
+	userId: string,
+	video: typeof videos.$inferSelect,
+): Promise<SpeakerLabelSource> {
+	const deadline = Date.now() + SPEAKER_LABEL_SOURCE_WAIT_MS;
+	let backoffMs = 15_000;
+	while (Date.now() < deadline) {
+		const source = await prepareSpeakerLabelSource(videoId, userId, video);
+		const remainingMs = deadline - Date.now();
+		if (remainingMs <= 0) break;
+		if (source) return source;
+		await sleep(Math.min(backoffMs, remainingMs));
+		backoffMs = Math.min(backoffMs * 2, 120_000);
+	}
+	throw new FatalError(
+		"Timed out after 6 hours waiting for the speaker-label preserved source",
+	);
 }
 
 export async function prepareSpeakerLabelSource(
 	videoId: string,
 	userId: string,
 	video: typeof videos.$inferSelect,
-): Promise<SpeakerLabelSource> {
+): Promise<SpeakerLabelSource | null> {
 	"use step";
-	const source = await loadSpeakerLabelSource(videoId, userId);
-	if (
-		(video.bucket ?? null) !== source.bucket ||
-		(video.storageIntegrationId ?? null) !== source.storageIntegrationId
-	) {
-		throw new FatalError("Speaker-label recording storage changed");
-	}
-	return source;
+	return findSpeakerLabelSource(videoId, userId, db(), {
+		bucket: video.bucket ?? null,
+		storageIntegrationId: video.storageIntegrationId ?? null,
+	});
 }
 
+// Pending deliveries carry attempts from the readiness step that threw on an unready source.
 prepareSpeakerLabelSource.maxRetries = 60;
 
 async function loadVideoForEditTranscriptBackfill(videoId: string) {
@@ -585,28 +631,49 @@ async function markSkipped(videoId: string): Promise<void> {
 	await clearLiveTranscriptFlag(videoId);
 }
 
-async function markNoAudio(videoId: string): Promise<void> {
-	"use step";
+type TranscriptionStatusOptions = { requireUnclaimed: true };
 
-	await db()
-		.update(videos)
-		.set({ transcriptionStatus: "NO_AUDIO" })
-		.where(
-			and(
-				eq(videos.id, videoId as Video.VideoId),
-				eq(videos.transcriptionStatus, "PROCESSING"),
-			),
-		);
-	await clearLiveTranscriptFlag(videoId);
-}
-
-async function markError(
+export async function markNoAudio(
 	videoId: string,
 	reservationToken?: string,
 	transcriptId?: string,
+	options?: TranscriptionStatusOptions,
 ): Promise<void> {
 	"use step";
 
+	await markTranscriptionStatus(
+		videoId,
+		"NO_AUDIO",
+		reservationToken,
+		transcriptId,
+		options,
+	);
+}
+
+export async function markError(
+	videoId: string,
+	reservationToken?: string,
+	transcriptId?: string,
+	options?: TranscriptionStatusOptions,
+): Promise<void> {
+	"use step";
+
+	await markTranscriptionStatus(
+		videoId,
+		"ERROR",
+		reservationToken,
+		transcriptId,
+		options,
+	);
+}
+
+async function markTranscriptionStatus(
+	videoId: string,
+	transcriptionStatus: "NO_AUDIO" | "ERROR",
+	reservationToken?: string,
+	transcriptId?: string,
+	options?: TranscriptionStatusOptions,
+): Promise<void> {
 	await db().transaction(async (tx) => {
 		// Match admission's lock order so a new claim cannot slip past this check.
 		await tx.execute(
@@ -617,12 +684,14 @@ async function markError(
 			? claim?.token === reservationToken
 			: transcriptId
 				? claim?.transcriptId === transcriptId
-				: !claim;
+				: !claim ||
+					(!options?.requireUnclaimed &&
+						(!claim.adopted || claim.state === "accepted"));
 		if (!canWrite) return;
 
 		await tx
 			.update(videos)
-			.set({ transcriptionStatus: "ERROR" })
+			.set({ transcriptionStatus })
 			.where(
 				and(
 					eq(videos.id, videoId as Video.VideoId),
@@ -816,26 +885,27 @@ async function extractAudio(
 		audioBuffer = await audioBufferFromSignedUrl(videoUrl, videoId);
 	}
 	if (!audioBuffer) return null;
+	let audioKey: string;
+	const writeAudio = (key: string) =>
+		bucket
+			.putObject(key, audioBuffer, { contentType: "audio/mpeg" })
+			.pipe(runWorkflowPromise);
 	if (speakerLabelSource) {
-		await bindSpeakerLabelAudio(
+		audioKey = await bindSpeakerLabelAudio(
 			speakerLabelSource,
 			reservationToken,
 			audioBuffer,
 			await verifyExtractedMp3(audioBuffer),
+			writeAudio,
 		);
+	} else {
+		audioKey = transcribeTempAudioKey(userId, videoId, tempAudioFilename);
+		await writeAudio(audioKey);
 	}
 
 	console.log(
 		`[transcribe] Extracted audio for ${videoId}: ${audioBuffer.length} bytes`,
 	);
-
-	const audioKey = transcribeTempAudioKey(userId, videoId, tempAudioFilename);
-
-	await bucket
-		.putObject(audioKey, audioBuffer, {
-			contentType: "audio/mpeg",
-		})
-		.pipe(runWorkflowPromise);
 
 	const audioSignedUrl = await bucket
 		.getInternalSignedObjectUrl(audioKey)
@@ -1535,15 +1605,18 @@ async function clearEditTranscriptBackfill(videoId: string, requestId: string) {
 		);
 }
 
-async function cleanupTempAudio(
+export async function cleanupTempAudio(
 	videoId: string,
 	userId: string,
 	video: typeof videos.$inferSelect,
 	tempAudioFilename = "audio-temp.mp3",
+	reservationToken?: string,
 ): Promise<void> {
 	"use step";
 
-	const audioKey = transcribeTempAudioKey(userId, videoId, tempAudioFilename);
+	const audioKey = reservationToken
+		? speakerLabelTempAudioKey(videoId, reservationToken)
+		: transcribeTempAudioKey(userId, videoId, tempAudioFilename);
 
 	try {
 		const [bucket] = await Storage.getAccessForVideo(

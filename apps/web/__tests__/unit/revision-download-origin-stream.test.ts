@@ -15,7 +15,55 @@ import {
 	ORIGIN_SERVICE_HEADER,
 	verifyInternalServiceRequest,
 } from "@/lib/revision-media-token";
-import { httpOriginClient } from "@/lib/revision-publication-origin";
+import {
+	httpOriginClient,
+	originSourceId,
+} from "@/lib/revision-publication-origin";
+
+it("signs a source mezz stream with the prepare cache ID and both digests", async () => {
+	vi.stubEnv(
+		"REVISION_ORIGIN_SERVICE_SECRET",
+		"service-token-service-token-svc01",
+	);
+	vi.stubEnv("CAP_INSTANT_FINISH_ORIGIN_INTERNAL_URL", "http://origin.test");
+	try {
+		const upstream = new Response("source-mezz", {
+			headers: { "x-cap-mezz-snapshot": "a".repeat(64) },
+		});
+		transport.fetch.mockResolvedValue(upstream);
+		const signal = new AbortController().signal;
+		const sourceKey = "private/source/video1234/original";
+		const sha256 = "b".repeat(64);
+		const a1Digest = "c".repeat(64);
+		const client = httpOriginClient();
+		expect(client.streamSourceMezz).toBeTypeOf("function");
+		const response = await client.streamSourceMezz?.({
+			videoId: "video1234",
+			sourceKey,
+			sha256,
+			a1Digest,
+			name: "mezz.mp4",
+			signal,
+		});
+		const path = `/internal/sources/video1234/mezz/${originSourceId(sourceKey)}/${sha256}/${a1Digest}/mezz.mp4`;
+		const [url, options] = transport.fetch.mock.calls[0] ?? [];
+		expect(url).toBe(`http://origin.test${path}`);
+		expect(options?.signal).toBe(signal);
+		expect(
+			verifyInternalServiceRequest(
+				options?.headers[ORIGIN_SERVICE_HEADER] ?? "",
+				{
+					method: "GET",
+					path,
+				},
+			),
+		).toBe(true);
+		expect(response?.body).toBe(upstream.body);
+		expect(response?.headers.get("x-cap-mezz-snapshot")).toBe("a".repeat(64));
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});
 
 describe("finalized origin download stream transport", () => {
 	it("signs the exact internal GET and passes an unbuffered abortable body through", async () => {
