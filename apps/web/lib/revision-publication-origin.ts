@@ -6,7 +6,10 @@ import {
 	ORIGIN_SERVICE_HEADER,
 	signInternalServiceRequest,
 } from "@/lib/revision-media-token";
-import { sha256Hex } from "@/lib/revision-publication-metadata";
+import {
+	RevisionPublicationError,
+	sha256Hex,
+} from "@/lib/revision-publication-metadata";
 
 export const INTERNAL_TOKEN_HEADER = ORIGIN_SERVICE_HEADER;
 // Origin's immutable media plan, not the web intent profile's version.
@@ -267,6 +270,19 @@ async function signedFetch(
 	});
 }
 
+async function checkSourceRestore(response: {
+	status: number;
+	text(): Promise<string>;
+}) {
+	if (response.status !== 503) return;
+	const body = await response.text();
+	if (body.includes('"source_cache_restore_unavailable"'))
+		throw new RevisionPublicationError(
+			503,
+			"The recording source could not be restored. Try again shortly.",
+		);
+}
+
 export function httpOriginClient(signal?: AbortSignal): OriginClient {
 	return {
 		signal,
@@ -275,6 +291,7 @@ export function httpOriginClient(signal?: AbortSignal): OriginClient {
 			const encoded = JSON.stringify(body);
 			const response = await signedFetch(path, "POST", encoded, signal);
 			if (!response.ok) {
+				await checkSourceRestore(response);
 				throw new Error(`Revision prepare failed with HTTP ${response.status}`);
 			}
 			const attestationBody = await response.text();
@@ -316,6 +333,7 @@ export function httpOriginClient(signal?: AbortSignal): OriginClient {
 			const encoded = JSON.stringify(body);
 			const response = await signedFetch(path, "POST", encoded, signal);
 			if (!response.ok) {
+				await checkSourceRestore(response);
 				throw new Error(`Frame selection failed with HTTP ${response.status}`);
 			}
 			const payload = (await response.json()) as unknown;
@@ -427,6 +445,7 @@ export async function prepareSourceOnEditorOpen(input: {
 	} satisfies SourcePrepareBody);
 	const response = await signedFetch(path, "POST", encoded);
 	if (!response.ok) {
+		await checkSourceRestore(response);
 		throw new Error(`Source prepare failed with HTTP ${response.status}`);
 	}
 	const payload = (await response.json()) as Partial<SourcePrepareResult>;

@@ -375,6 +375,13 @@ def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | No
     return record
 
 
+def presentation_decode_command(source: Path, dest: str) -> list[str]:
+    return [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(source),
+        "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(SR), "-f", "f32le", dest,
+    ]
+
+
 def prepare_presentation(source: Path) -> dict:
     """One full-file decode. Sample i is presentation time i/SR. Not a request path.
 
@@ -398,11 +405,7 @@ def prepare_presentation(source: Path) -> dict:
     if dest.exists():
         dest.unlink()
     result = subprocess.run(
-        [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-            "-map", "0:a:0",
-            "-vn", "-ac", "2", "-ar", str(SR), "-f", "f32le", str(dest),
-        ],
+        presentation_decode_command(source, str(dest)),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
     )
     if result.returncode:
@@ -432,6 +435,14 @@ def prepare_presentation(source: Path) -> dict:
 
 _PCM: dict[str, np.ndarray] = {}
 _PCM_RECORD: dict[str, dict] = {}
+
+
+def drop_source_cache(root: Path) -> None:
+    prefix = f"{root}/"
+    for cache in (_PCM, _PCM_RECORD, _SHA):
+        for key in list(cache):
+            if key.startswith(prefix):
+                cache.pop(key, None)
 
 
 def load_presentation(source: Path) -> tuple[np.ndarray, dict]:

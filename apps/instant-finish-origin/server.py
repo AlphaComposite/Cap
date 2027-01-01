@@ -27,6 +27,7 @@ import limits
 import service_auth
 from mezzanine import MezzanineError, _A1_SLOT, build_mezzanine, load_source_bind
 from publication import PublicationStore
+from source_cache import MEZZ_FILES as SOURCE_MEZZ_FILES, RESTORED, SourceCache, SourceRestoreUnavailable
 from storage import ObjectIdentity, ObjectStore, PresignedObjectStore, ShaIdentityCache, StorageError, atomic_write, private
 
 MEDIA_RE = re.compile(
@@ -39,9 +40,6 @@ SOURCE_SELECT_RE = re.compile(r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64}
 SOURCE_MEZZ_RE = re.compile(
     r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64})/mezz/(?P<source>[a-f0-9]{32})/"
     r"(?P<sha>[a-f0-9]{64})/(?P<a1>[a-f0-9]{64})/(?P<name>[a-z0-9.-]+)$"
-)
-SOURCE_MEZZ_FILES = (
-    "mezz.mp4", "mezz.source-bind.json", "mezz.prep.json", "mezz.keyframes.json", "mezz.frames.json",
 )
 REVISION_PREPARE_RE = re.compile(r"^/internal/revisions/(?P<rev>[A-Za-z0-9_-]{8,128})/prepare$")
 REVISION_DOWNLOAD_RE = re.compile(r"^/internal/revisions/(?P<rev>[A-Za-z0-9_-]{8,128})/download$")
@@ -164,6 +162,7 @@ class DownloadJob:
         self.thread: threading.Thread | None = None
         self.failed = False
         self.busy = False
+        self.restore_failed = False
         self.reported = False
 
 
@@ -442,6 +441,7 @@ class OriginApp:
         self._origins: dict[str, tuple[lib_origin.Origin, float]] = {}
         self._lock = threading.Lock()
         self._prepare_locks: dict[str, threading.Lock] = {}
+        self.source_cache = SourceCache(self)
         self._downloads: dict[str, DownloadJob] = {}
         self._download_lock = threading.Lock()
         self.download_gate: Callable[[], None] | None = None
@@ -464,12 +464,20 @@ class OriginApp:
             return self._text(404, b"not found")
         if path == "/health":
             return self._json(200, {"ok": True})
-        if path.startswith("/internal/"):
-            return self._internal(method, path, headers)
-        match = MEDIA_RE.match(path)
-        if match is None:
-            return self._text(404, b"not found")
-        return self._media(method, match, parse_qs(parsed.query), headers)
+        try:
+            if path.startswith("/internal/"):
+                return self._internal(method, path, headers)
+            match = MEDIA_RE.match(path)
+            if match is None:
+                return self._text(404, b"not found")
+            return self._media(method, match, parse_qs(parsed.query), headers)
+        except SourceRestoreUnavailable:
+            return self._restore_unavailable()
+
+    def _restore_unavailable(self) -> tuple[int, bytes, str, dict[str, str]]:
+        status, body, content_type, extra = self._json(503, {"error": "source_cache_restore_unavailable"})
+        extra["Retry-After"] = limits.RETRY_AFTER_S
+        return status, body, content_type, extra
 
     def _internal(self, method: str, path: str, headers) -> tuple[int, bytes | StreamedBody, str, dict[str, str]]:
         body = headers.get("_body") or b""
@@ -555,35 +563,37 @@ class OriginApp:
             or parsed is None
         ):
             return self._text(400, b"bad request")
-        try:
-            mezz, _original, cached_sha = self._source_files(
-                video_id, source_id, expected_sha
-            )
-        except (
-            lib_origin.MezzanineRequired,
-            lib_origin.CacheIntegrityError,
-            MezzanineError,
-        ):
-            return self._text(409, b"source mismatch")
-        if mezz.parent.name != cache_source_id(source_id):
-            key = self._remembered_key(video_id)
-            if not key:
-                return self._text(409, b"source mismatch")
+        cache_id = self._cache_id(video_id, source_id)
+        with self.source_cache.use(video_id, cache_id, sha=expected_sha):
             try:
-                ready_id = json.dumps(
-                    {"v": 1, "key": key, "sha256": cached_sha,
-                     **_probe_source(_original, load_source_bind(mezz))},
-                    sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                mezz, _original, cached_sha = self._source_files(
+                    video_id, source_id, expected_sha, cache_id=cache_id
                 )
-            except (OSError, ValueError, TypeError, KeyError, MezzanineError):
+            except (
+                lib_origin.MezzanineRequired,
+                lib_origin.CacheIntegrityError,
+                MezzanineError,
+            ):
                 return self._text(409, b"source mismatch")
-            if source_id != ready_id:
+            if mezz.parent.name != cache_source_id(source_id):
+                key = self._remembered_key(video_id)
+                if not key:
+                    return self._text(409, b"source mismatch")
+                try:
+                    ready_id = json.dumps(
+                        {"v": 1, "key": key, "sha256": cached_sha,
+                         **_probe_source(_original, load_source_bind(mezz))},
+                        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                    )
+                except (OSError, ValueError, TypeError, KeyError, MezzanineError):
+                    return self._text(409, b"source mismatch")
+                if source_id != ready_id:
+                    return self._text(409, b"source mismatch")
+            try:
+                mezz_sha, probed, ticks, _durs, _keyframes, _prep = lib_origin.cached_mezz_index(mezz)
+            except Exception:
+                _log_failed("frame-selection", reason="IndexUnavailable", video=video_id)
                 return self._text(409, b"source mismatch")
-        try:
-            mezz_sha, probed, ticks, _durs, _keyframes, _prep = lib_origin.cached_mezz_index(mezz)
-        except Exception:
-            _log_failed("frame-selection", reason="IndexUnavailable", video=video_id)
-            return self._text(409, b"source mismatch")
         timescale = getattr(probed, "timescale", None)
         if (
             mezz_sha != a1
@@ -655,6 +665,7 @@ class OriginApp:
                     return unavailable
                 directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
+                    self.source_cache.touch(root)
                     identities = {}
                     for filename in SOURCE_MEZZ_FILES:
                         fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -722,8 +733,15 @@ class OriginApp:
         if row is None or row.sha256 != expected:
             return self._json(409, {"error": "source_key_mismatch"})
         cache_id = cache_source_id(source_id)
-        with self._source_prepare_lock(cache_id):
-            return self._peaks_locked(video_id, cache_id, key, expected, source_duration)
+        with self.source_cache.use(video_id, cache_id, key=key, sha=expected, wait=True) as root:
+            if (root / RESTORED).is_file():
+                return self._peaks_locked(video_id, cache_id, key, expected, source_duration, root / "original.mp4")
+            with self._source_prepare_lock(cache_id):
+                try:
+                    return self._peaks_locked(video_id, cache_id, key, expected, source_duration)
+                finally:
+                    if root.is_dir():
+                        self.source_cache.touch(root)
 
     def _peaks_locked(
         self,
@@ -732,9 +750,10 @@ class OriginApp:
         key: str,
         expected: str,
         source_duration: float | None = None,
+        original: Path | None = None,
     ) -> tuple[int, bytes, str, dict[str, str]]:
         try:
-            original = self._materialize_original(cache_id, key)
+            original = original if original is not None else self._materialize_original(cache_id, key)
             file_sha = lib_origin.sha256_file(original)
             if file_sha != expected:
                 return self._json(409, {"error": "source_key_mismatch"})
@@ -797,19 +816,25 @@ class OriginApp:
             return self._json(409, {"error": "source_key_mismatch"})
         # Overlapping editor opens share one build temp. Publishing a mezz before its
         # bind exists made the next open treat a corrupt file as ready and return 409.
-        with self._source_prepare_lock(cache_id):
-            if not self._admit_prepare_key(video_id, key):
-                return self._json(409, {"error": "source_key_mismatch"})
-            scope = nullcontext()
-            if key.endswith("/result.mp4") and isinstance(self.objects, PresignedObjectStore):
-                scope = self.objects.prepare_original(
-                    video_id, key, lambda: self._admit_prepare_key(video_id, key)
-                )
-            try:
-                with scope:
-                    return self._prepare_source_locked(video_id, cache_id, source_id, key)
-            except StorageError:
-                return self._json(409, {"error": "source_key_mismatch"})
+        with self.source_cache.use(video_id, cache_id, key=key, wait=True) as root:
+            if (root / RESTORED).is_file():
+                return self._prepare_restored_source(video_id, cache_id, source_id, key, root)
+            with self._source_prepare_lock(cache_id):
+                if not self._admit_prepare_key(video_id, key):
+                    return self._json(409, {"error": "source_key_mismatch"})
+                scope = nullcontext()
+                if key.endswith("/result.mp4") and isinstance(self.objects, PresignedObjectStore):
+                    scope = self.objects.prepare_original(
+                        video_id, key, lambda: self._admit_prepare_key(video_id, key)
+                    )
+                try:
+                    with scope:
+                        return self._prepare_source_locked(video_id, cache_id, source_id, key)
+                except StorageError:
+                    return self._json(409, {"error": "source_key_mismatch"})
+                finally:
+                    if root.is_dir():
+                        self.source_cache.touch(root)
 
     def _admit_prepare_key(self, video_id: str, key: str, *, original_prepare: bool = True) -> bool:
         if key.lower().endswith("result.mp4"):
@@ -885,6 +910,29 @@ class OriginApp:
         except Exception as exc:
             _log_failed("source-prepare", exc, video=video_id)
             return self._text(500, b"unavailable")
+        return self._prepared_source(source_id, key, bind, probed, warm)
+
+    def _prepare_restored_source(
+        self, video_id: str, cache_id: str, source_id: str, key: str, root: Path,
+    ) -> tuple[int, bytes, str, dict[str, str]]:
+        original, mezz = root / "original.mp4", root / "mezz.mp4"
+        try:
+            live = self.store.source(video_id)
+            restored = json.loads((root / RESTORED).read_text())
+            bind = load_source_bind(mezz)
+            if (live is None or live.live_key != key or restored != {"liveKey": key, "sha256": live.sha256}
+                    or bind["source_sha256"] != live.sha256):
+                raise ValueError("restored source identity changed")
+            audio = lib_audio.audio_source_for(original, mezz)
+            warm = lib_origin.warm_for_source(cache_id, mezz, audio)
+            self._remember_source(video_id, cache_id, key)
+            return self._prepared_source(source_id, key, bind, _probe_source(original, bind), warm)
+        except Exception as exc:
+            raise SourceRestoreUnavailable("restored source unavailable") from exc
+
+    def _prepared_source(
+        self, source_id: str, key: str, bind: dict, probed: dict, warm: dict,
+    ) -> tuple[int, bytes, str, dict[str, str]]:
         ttl = float(os.environ.get("ORIGIN_WARM_TTL_S", "600"))
         expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + ttl))
         payload = {
@@ -954,6 +1002,8 @@ class OriginApp:
                 decoded = _decode_check(init, seg0)
                 duration = lib_origin.duration_ticks(origin.segments) / origin.profile.timescale
                 captions, chapters = self._write_side_artifacts(revision_id, origin, body, duration)
+            except SourceRestoreUnavailable:
+                raise
             except lib_origin.EncodeCancelled:
                 return self._text(499, b"superseded")
             except lib_origin.MezzanineRequired:
@@ -1041,6 +1091,8 @@ class OriginApp:
             }
             transferred = True
             return 200, body, "video/mp4", extra
+        except SourceRestoreUnavailable:
+            raise
         except Exception as exc:
             _log_failed("revision-download", exc, video=row.video_id, rev=revision_id)
             return self._text(500, b"unavailable")
@@ -1061,6 +1113,8 @@ class OriginApp:
         try:
             ranges = json.loads(ranges_path.read_text())
             origin = self._origin_for(row.video_id, row.source_id, ranges, revision_id=revision_id) if hold is not None else None
+        except SourceRestoreUnavailable:
+            raise
         except Exception as exc:
             _log_failed(
                 "revision-download",
@@ -1087,6 +1141,8 @@ class OriginApp:
             if job is not None and job.failed and not job.reported:
                 job.reported = True
                 self._downloads.pop(revision_id, None)
+                if job.restore_failed:
+                    return self._restore_unavailable()
                 if job.busy:
                     return self._text(503, b"encode busy")
                 return self._text(500, b"unavailable")
@@ -1161,6 +1217,7 @@ class OriginApp:
                         slot.finish()
         except Exception as exc:
             job.failed = True
+            job.restore_failed = isinstance(exc, SourceRestoreUnavailable)
             # Reported as 503 so the web job keeps its backoff but does not
             # spend a terminal failed cycle on a busy origin.
             job.busy = isinstance(exc, TimeoutError) and str(exc) == "encode busy"
@@ -1219,6 +1276,8 @@ class OriginApp:
                 status = 206
             transferred = True
             return status, body, "video/mp4", extra
+        except SourceRestoreUnavailable:
+            raise
         except Exception as exc:
             _log_failed("media", exc, video=video_id, rev=revision_id, kind="download.mp4")
             return self._text(500, b"unavailable")
@@ -1292,6 +1351,8 @@ class OriginApp:
             status, body, content_type, extra = self._text(503, b"encode busy")
             extra["Retry-After"] = limits.RETRY_AFTER_S
             return status, body, content_type, extra
+        except SourceRestoreUnavailable:
+            raise
         except (lib_origin.MezzanineRequired, lib_origin.CacheIntegrityError, Exception) as exc:
             _log_failed("media", exc, video=video_id, rev=revision_id, kind=kind)
             return self._text(500, b"unavailable")
@@ -1465,38 +1526,46 @@ with http.open(request, timeout=15) as response:
         source_key: str | None = None,
         revision_id: str | None = None,
     ) -> lib_origin.Origin:
-        # ponytail: capb2 cold max 456ms, warm median 0.11ms; keep authorization, profile identity before optimizing.
-        started = time.perf_counter()
-        mezz, original, source_sha = self._source_files(video_id, source_id, expected_sha, source_key)
-        source_ready = time.perf_counter()
-        if os.environ.get("CAP_WORKER_TIMING") == "1":
-            print("origin-source-timing " + json.dumps({"videoId": video_id, "ms": round((source_ready - started) * 1000, 3)}), flush=True)
-        expected_rev = _namespace(self.cache, revision_id) if revision_id is not None else None
-        base_key = f"{source_sha}:{lib_origin.canonical_spec(ranges).hex()}"
-        keys = (f"{base_key}:{expected_rev}", f"{base_key}:new") if expected_rev is not None else (f"{base_key}:new",)
-        with self._lock:
-            for key in keys:
-                found = self._origins.get(key)
-                if found is not None and (expected_rev is None or found[0].rev == expected_rev):
-                    origin, _seen = found
-                    self._origins[key] = (origin, time.monotonic())
-                    return origin
-        # Cache miss only, outside the lock: may probe/encode a silent track.
-        audio = lib_audio.audio_source_for(original, mezz)
-        now = time.monotonic()
-        with self._lock:
-            self._evict_origins(now)
-            for key in keys:
-                found = self._origins.get(key)
-                if found is not None and (expected_rev is None or found[0].rev == expected_rev):
-                    origin, _seen = found
-                    self._origins[key] = (origin, now)
-                    return origin
+        cache_id = self._cache_id(video_id, source_id)
+        with self.source_cache.use(video_id, cache_id, key=source_key, sha=expected_sha):
+            # ponytail: capb2 cold max 456ms, warm median 0.11ms; keep authorization, profile identity before optimizing.
+            started = time.perf_counter()
+            mezz, original, source_sha = self._source_files(video_id, source_id, expected_sha, source_key, cache_id=cache_id)
+            source_ready = time.perf_counter()
+            if os.environ.get("CAP_WORKER_TIMING") == "1":
+                print("origin-source-timing " + json.dumps({"videoId": video_id, "ms": round((source_ready - started) * 1000, 3)}), flush=True)
+            expected_rev = _namespace(self.cache, revision_id) if revision_id is not None else None
+            base_key = f"{mezz.parent}:{source_sha}:{lib_origin.canonical_spec(ranges).hex()}"
+            keys = (f"{base_key}:{expected_rev}", f"{base_key}:new") if expected_rev is not None else (f"{base_key}:new",)
+            with self._lock:
+                for key in keys:
+                    found = self._origins.get(key)
+                    if found is not None and (expected_rev is None or found[0].rev == expected_rev):
+                        origin, _seen = found
+                        self._origins[key] = (origin, time.monotonic())
+                        break
+                else:
+                    origin = None
+            if origin is not None:
+                self.source_cache.use_namespace(origin.mezz_sha256)
+                return origin
+            audio = lib_audio.audio_source_for(original, mezz)
             origin = lib_origin.Origin(mezz, audio, self.cache, ranges, source_sha, expected_rev=expected_rev)
-            key = f"{base_key}:{expected_rev or 'new'}"
-            self._origins[key] = (origin, now)
-            self._evict_origins(now)
-            return origin
+            self.source_cache.use_namespace(origin.mezz_sha256)
+            now = time.monotonic()
+            with self._lock:
+                self._evict_origins(now)
+                for key in keys:
+                    found = self._origins.get(key)
+                    if found is not None and (expected_rev is None or found[0].rev == expected_rev):
+                        origin, _seen = found
+                        self._origins[key] = (origin, now)
+                        return origin
+                key = f"{base_key}:{expected_rev or 'new'}"
+                self._origins[key] = (origin, now)
+                self.source_cache.holders[id(origin)] = origin
+                self._evict_origins(now)
+                return origin
 
     def _evict_origins(self, now: float) -> None:
         stale = [key for key, (_origin, seen) in self._origins.items() if now - seen > limits.ORIGIN_CACHE_TTL_S]
@@ -1528,8 +1597,10 @@ with http.open(request, timeout=15) as response:
         source_id: str,
         expected_sha: str | None = None,
         source_key: str | None = None,
+        *,
+        cache_id: str | None = None,
     ) -> tuple[Path, Path, str]:
-        root = self.cache / "sources" / self._cache_id(video_id, source_id)
+        root = self.source_cache.root(cache_id or self._cache_id(video_id, source_id))
         original = root / "original.mp4"
         mezz = root / "mezz.mp4"
         if not mezz.is_file() or not original.is_file():
@@ -1537,6 +1608,11 @@ with http.open(request, timeout=15) as response:
         bind = load_source_bind(mezz)
         bound = bind.get("source_sha256")
         key = source_key or self._remembered_key(video_id)
+        if (root / RESTORED).is_file():
+            restored = json.loads((root / RESTORED).read_text())
+            if restored != {"liveKey": key, "sha256": bound} or (expected_sha is not None and expected_sha != bound):
+                raise SourceRestoreUnavailable("restored source identity changed")
+            return mezz, original, bound
         ident = self._identity(key) if key and os.environ.get("ORIGIN_SHA_REHASH") != "1" else None
         cached = self._sha_cache.get(ident) if ident is not None else None
         if cached is None:
@@ -1783,6 +1859,8 @@ with http.open(request, timeout=15) as response:
             status, body, content_type, extra = self._text(503, b"encode busy")
             extra["Retry-After"] = limits.RETRY_AFTER_S
             return status, body, content_type, extra
+        except SourceRestoreUnavailable:
+            raise
         except Exception as exc:
             _log_failed("artifact", exc, video=row.video_id, rev=revision_id, kind=kind)
             return self._text(500, b"unavailable")
@@ -2521,9 +2599,13 @@ def main() -> None:
     bind = os.environ.get("ORIGIN_BIND", "0.0.0.0")
     port = int(os.environ.get("ORIGIN_PORT", "3020"))
     httpd = serve(app, bind, port)
+    stop = threading.Event()
+    if endpoint and os.environ.get("ORIGIN_SOURCE_CACHE_EVICTION") != "off":
+        threading.Thread(target=app.source_cache.run, args=(stop,), name="source-cache-sweep", daemon=True).start()
     try:
-        threading.Event().wait()
+        stop.wait()
     finally:
+        stop.set()
         httpd.shutdown()
 
 

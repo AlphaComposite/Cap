@@ -21,7 +21,7 @@ import { downloadFailureClass } from "@/lib/revision-download-job";
 import type { OriginClient } from "@/lib/revision-publication-origin";
 import { sourceObject } from "../../../packages/database/schema";
 
-const FILES = [
+export const DURABLE_MEZZ_FILES = [
 	"mezz.mp4",
 	"mezz.source-bind.json",
 	"mezz.prep.json",
@@ -50,7 +50,7 @@ type Receipt = {
 	validation: "verified";
 	sha256: string;
 	a1Digest: string;
-	files: Record<(typeof FILES)[number], Artifact>;
+	files: Record<(typeof DURABLE_MEZZ_FILES)[number], Artifact>;
 };
 type Retry = {
 	attempts: number;
@@ -110,8 +110,8 @@ export function verifiedDurableMezz(source: Prepared): Receipt | undefined {
 		!sameSource(state, source) ||
 		state?.validation !== "verified" ||
 		!state.files ||
-		Object.keys(state.files).length !== FILES.length ||
-		!FILES.every((name) => {
+		Object.keys(state.files).length !== DURABLE_MEZZ_FILES.length ||
+		!DURABLE_MEZZ_FILES.every((name) => {
 			const file = state.files?.[name];
 			return (
 				file &&
@@ -235,7 +235,7 @@ async function persistMezzFile({
 	body: ReadableStream<Uint8Array>;
 	size: number;
 	key: string;
-	name: (typeof FILES)[number];
+	name: (typeof DURABLE_MEZZ_FILES)[number];
 	expectedSha256?: string;
 	validateInline?: (bytes: Buffer) => void;
 	checkLease: () => Promise<void>;
@@ -406,7 +406,7 @@ async function persistMezz(
 	const files: Receipt["files"] = {} as Receipt["files"];
 	let snapshot: string | null = null;
 	let indexSha256: string | undefined;
-	for (const name of FILES) {
+	for (const name of DURABLE_MEZZ_FILES) {
 		const response = await origin.streamSourceMezz({
 			videoId: source.videoId,
 			sourceKey: source.liveKey,
