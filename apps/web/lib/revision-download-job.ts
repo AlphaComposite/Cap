@@ -26,6 +26,8 @@ export const DOWNLOAD_MAX_FAILURES = 8;
 export const DOWNLOAD_MAX_POLLS = 240;
 export const DOWNLOAD_MAX_FAILED_CYCLES = 3;
 export const DOWNLOAD_FAILED_COOLDOWN_MS = 30 * 60 * 1000;
+export const SUPERSEDED_CHECK_MS = 15_000;
+export const SUPERSEDED_MAX_READS = 2;
 
 const DOWNLOAD_POLL_MS = 5_000;
 const DOWNLOAD_BACKOFF_MS = [
@@ -390,6 +392,48 @@ async function finishDownload(
 	let status = 500;
 	let busy = false;
 	let receipt: DownloadReceipt | undefined;
+	// A failed read counts as current so the normal retry path decides.
+	const stillCurrent = () =>
+		publicationPointsAt(database, claimed.payload).catch(() => true);
+	const superseded = new AbortController();
+	// The next poll is scheduled once the read settles or has waited SUPERSEDED_CHECK_MS, whichever comes first, so a
+	// stalled read cannot stop later checks. At most SUPERSEDED_MAX_READS reads are outstanding; none start after exit.
+	let watching = true;
+	let outstanding = 0;
+	let watcher: ReturnType<typeof setTimeout> | undefined;
+	const schedule = () => {
+		if (watching && !superseded.signal.aborted)
+			watcher = setTimeout(tick, SUPERSEDED_CHECK_MS);
+	};
+	const tick = () => {
+		if (outstanding >= SUPERSEDED_MAX_READS) {
+			schedule();
+			return;
+		}
+		let advanced = false;
+		const advance = () => {
+			if (advanced) return;
+			advanced = true;
+			clearTimeout(watcher);
+			schedule();
+		};
+		outstanding += 1;
+		void publicationPointsAt(database, claimed.payload)
+			.then((current) => {
+				if (!current) {
+					const error = new Error("Revision superseded");
+					error.name = "RevisionSuperseded";
+					superseded.abort(error);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				outstanding -= 1;
+				advance();
+			});
+		watcher = setTimeout(advance, SUPERSEDED_CHECK_MS);
+	};
+	schedule();
 	try {
 		const [revision] = await database
 			.select({
@@ -407,6 +451,7 @@ async function finishDownload(
 			AbortSignal.timeout(
 				downloadTransferMs(revision?.metadataSnapshot?.durationSeconds),
 			),
+			superseded.signal,
 			...(origin.signal ? [origin.signal] : []),
 		]);
 		const stored = (
@@ -440,10 +485,21 @@ async function finishDownload(
 			const { metadataSnapshot, ...identity } = revision;
 			if (!receipt) {
 				receipt = await persistRevisionDownload({ identity, origin, signal });
-				if (
-					!(await markRevisionDownloadReady(database, claimed, receipt, true))
-				)
+				const markedReady = await markRevisionDownloadReady(
+					database,
+					claimed,
+					receipt,
+					true,
+				);
+				superseded.signal.throwIfAborted();
+				if (!markedReady) {
+					// The READY fence also rejects a revision superseded between
+					// watcher polls; release the slot instead of holding the lease.
+					if (!(await stillCurrent())) {
+						await deleteLeased(database, claimed.id, claimed.leaseToken);
+					}
 					return;
+				}
 				already = true;
 			}
 			const snapshot = hlsSnapshot(metadataSnapshot);
@@ -459,13 +515,24 @@ async function finishDownload(
 			if (!(await markRevisionDownloadReady(database, claimed, receipt)))
 				throw new Error("HlsCompletionFenceChanged");
 		}
+		superseded.signal.throwIfAborted();
 	} catch (error) {
+		// Covers failures raised after a save that landed between watcher polls
+		// (e.g. HlsCompletionFenceChanged): a superseded job is dropped, never
+		// alerted or rescheduled.
+		if (superseded.signal.aborted || !(await stillCurrent())) {
+			await deleteLeased(database, claimed.id, claimed.leaseToken);
+			return;
+		}
 		alertRevisionDownloadFailure({
 			videoId: claimed.payload.videoId,
 			revisionId: claimed.payload.revisionId,
 			reason: downloadFailureClass(error),
 		});
 		status = 500;
+	} finally {
+		watching = false;
+		clearTimeout(watcher);
 	}
 	const finishedAt = now ?? new Date();
 	// Encode-busy is raised only by the origin's slot wait, never by a broken
