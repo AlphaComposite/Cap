@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 import weakref
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -150,13 +151,16 @@ def _process_holds(proc: Path, inodes: set) -> bool:
     return False
 
 
-def _open_or_mapped(files: dict) -> bool:
+def _open_or_mapped(files: dict, deadline: float | None = None) -> bool:
     # Every process the origin can see (its own PID namespace in production), so media subprocesses that
-    # outlive a use() block still count. A process that cannot be read counts as busy.
+    # outlive a use() block still count. A process that cannot be read counts as busy, and so does a scan that
+    # reaches the sweep deadline before finishing (callers may hold admission locks).
     inodes = {(os.major(dev), os.minor(dev), ino) for dev, ino, *_ in files.values()}
     for proc in Path("/proc").iterdir():
         if not proc.name.isdigit():
             continue
+        if deadline is not None and time.monotonic() >= deadline:
+            return True
         try:
             if _process_holds(proc, inodes):
                 return True
@@ -220,6 +224,9 @@ class SourceCache:
         self.active: Counter[str] = Counter()
         self.holders = weakref.WeakValueDictionary()
         self.restore_slot = threading.Lock()
+        # restore-* temp dirs of in-flight restores; cleanup skips these and never takes restore_slot.
+        self.restoring: set[str] = set()
+        self.restoring_lock = threading.Lock()
         self.dirty: set[Path] = set()
         self.touching: set[Path] = set()
         self.epochs: Counter[str] = Counter()
@@ -371,6 +378,7 @@ class SourceCache:
         if not self.restore_slot.acquire(blocking=False):
             raise SourceRestoreUnavailable("source cache restore busy")
         temp = None
+        registered = None
         try:
             root = self.root(cache_id)
             lock = self.app._source_prepare_lock(cache_id)
@@ -383,7 +391,13 @@ class SourceCache:
             self._check_restore_source(video_id, receipt, key, sha)
             work = self.app.cache / "source-cache-work"
             work.mkdir(mode=0o700, exist_ok=True)
-            temp = Path(tempfile.mkdtemp(prefix="restore-", dir=work))
+            # Register the name before creating it, so concurrent temp cleanup can never remove this restore's dir.
+            temp_name = f"restore-{uuid.uuid4().hex}"
+            with self.restoring_lock:
+                self.restoring.add(temp_name)
+            registered = temp_name
+            temp = work / temp_name
+            temp.mkdir(mode=0o700)
             deadline = time.monotonic() + RESTORE_SECONDS
             for name in ("original.mp4", *MEZZ_FILES):
                 self.fetch(video_id, receipt, name, temp / name, deadline)
@@ -419,6 +433,9 @@ class SourceCache:
             if temp is not None:
                 lib_audio.drop_source_cache(temp)
                 shutil.rmtree(temp, ignore_errors=True)
+            if registered is not None:
+                with self.restoring_lock:
+                    self.restoring.discard(registered)
             self.restore_slot.release()
 
     def _restore_audio(self, original: Path, mezz: Path, retained: dict, audio_index: dict) -> None:
@@ -583,22 +600,22 @@ class SourceCache:
         _sync(trash.parent)
 
     def _remove_abandoned_temps(self, work: Path, *, startup: bool) -> None:
-        # restore-* dirs belong to the one restore that holds restore_slot; remove them only while no restore
-        # runs. prove-* dirs may belong to an in-flight eviction, so only startup (nothing running) removes them.
+        # A restore-* dir is abandoned unless an in-flight restore registered it (restores register the name before
+        # creating the dir, and names are unique). prove-* dirs may belong to an in-flight eviction, so only startup
+        # (nothing running) removes them. Cleanup never takes restore_slot, so it cannot turn a restore away.
         prefixes = ("restore-", "prove-") if startup else ("restore-",)
-        if not self.restore_slot.acquire(blocking=False):
-            return
-        try:
-            with os.scandir(work) as entries:
-                for entry in entries:
-                    if entry.name.startswith(prefixes) and entry.is_dir(follow_symlinks=False):
-                        try:
-                            shutil.rmtree(entry.path)
-                        except OSError as exc:
-                            print(f"source-cache temp-cleanup-failed dir={entry.name} reason={type(exc).__name__}",
-                                  file=sys.stderr, flush=True)
-        finally:
-            self.restore_slot.release()
+        with os.scandir(work) as entries:
+            for entry in entries:
+                if not (entry.name.startswith(prefixes) and entry.is_dir(follow_symlinks=False)):
+                    continue
+                with self.restoring_lock:
+                    if entry.name in self.restoring:
+                        continue
+                try:
+                    shutil.rmtree(entry.path)
+                except OSError as exc:
+                    print(f"source-cache temp-cleanup-failed dir={entry.name} reason={type(exc).__name__}",
+                          file=sys.stderr, flush=True)
 
     def recover(self, *, startup: bool = False) -> None:
         work = self.app.cache / "source-cache-work"
@@ -778,7 +795,7 @@ class SourceCache:
                     if not dropped:
                         return "in-memory", 0
                     if decoder is None:
-                        if _open_or_mapped(before | exports):
+                        if _open_or_mapped(before | exports, deadline):
                             return "open-mapped-or-locked", 0
                         if time.monotonic() >= deadline:
                             return "eligibility-changed", 0
@@ -796,7 +813,7 @@ class SourceCache:
                 _sync(directory)
             # Second scan after detach: the paths are gone, so nothing can newly open them; a holder that slipped
             # past the first scan (descriptor handoff, fork) is caught here and the detach is rolled back.
-            if _open_or_mapped(before | exports):
+            if _open_or_mapped(before | exports, deadline):
                 return "open-mapped-or-locked", 0
             try:
                 confirmed = eligible()

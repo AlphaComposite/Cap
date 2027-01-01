@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -299,17 +300,20 @@ class SourceCacheTests(unittest.TestCase):
             "open": "f = open(sys.argv[1], 'rb')",
             "mapped": "import mmap; g = open(sys.argv[1], 'rb'); f = mmap.mmap(g.fileno(), 0, access=mmap.ACCESS_READ, trackfd=False); g.close()",
             "thread-own-fd-table": (
-                "import ctypes, threading\n"
+                "import ctypes, os, threading\n"
                 "libc = ctypes.CDLL(None, use_errno=True)\n"
                 "held = threading.Event()\n"
                 "def hold():\n"
                 "    global f\n"
-                "    assert libc.syscall(436, 1 << 30, (1 << 30) + 1, 2) == 0\n"
-                "    f = open(sys.argv[1], 'rb')\n"
+                "    try:\n"
+                "        assert libc.syscall(436, 1 << 30, (1 << 30) + 1, 2) == 0\n"
+                "        f = open(sys.argv[1], 'rb')\n"
+                "    except BaseException:\n"
+                "        print('failed', flush=True); os._exit(1)\n"
                 "    held.set()\n"
                 "    time.sleep(60)\n"
                 "threading.Thread(target=hold, daemon=True).start()\n"
-                "held.wait()"),
+                "held.wait(30)"),
         }
         for kind, hold in holders.items():
             with self.subTest(kind):
@@ -317,7 +321,8 @@ class SourceCacheTests(unittest.TestCase):
                     [sys.executable, "-c", f"import sys, time\n{hold}\nprint('held', flush=True)\ntime.sleep(60)", str(path)],
                     stdout=subprocess.PIPE, text=True)
                 try:
-                    self.assertEqual(child.stdout.readline().strip(), "held")
+                    ready, _, _ = select.select([child.stdout], [], [], 30)
+                    self.assertEqual(child.stdout.readline().strip() if ready else "timeout", "held")
                     self.assertEqual(self.evict(), "open-mapped-or-locked")
                     self.assertTrue(path.is_file())
                 finally:
@@ -329,36 +334,43 @@ class SourceCacheTests(unittest.TestCase):
         self.setup_cache()
         inode = self.directory.stat().st_ino
         scans = iter([False, True])
-        with patch.object(source_cache, "_open_or_mapped", side_effect=lambda _: next(scans)):
+        with patch.object(source_cache, "_open_or_mapped", side_effect=lambda *_: next(scans)):
             self.assertEqual(self.evict(), "open-mapped-or-locked")
         self.assertEqual(self.directory.stat().st_ino, inode)
         self.assertTrue((self.directory / "mezz.mp4").is_file())
         work = self.app.cache / "source-cache-work"
         self.assertEqual([p.name for p in work.iterdir()] if work.is_dir() else [], [])
 
-    def test_abandoned_restore_temps_are_removed_only_when_no_restore_runs(self):
+    def test_busy_scan_past_the_deadline_counts_as_busy(self):
+        path = self.app.cache / "probe.bin"
+        path.write_bytes(b"x")
+        info = path.stat()
+        files = {"probe": (info.st_dev, info.st_ino)}
+        self.assertFalse(source_cache._open_or_mapped(files, time.monotonic() + 60))
+        self.assertTrue(source_cache._open_or_mapped(files, time.monotonic() - 1))
+
+    def test_abandoned_restore_temps_are_removed_but_registered_restores_are_kept(self):
         cache = self.app.source_cache
         work = self.app.cache / "source-cache-work"
         work.mkdir(mode=0o700, exist_ok=True)
 
         def temps():
-            for name in ("restore-a", "prove-b"):
+            for name in ("restore-a", "restore-live", "prove-b"):
                 (work / name).mkdir(exist_ok=True)
                 (work / name / "mezz.mp4").write_bytes(b"x")
 
         temps()
+        cache.restoring.add("restore-live")
         with cache.restore_slot:
+            # Cleanup does not need restore_slot, so a held slot does not stop it (and it never takes the slot).
             cache.recover()
-            cache.recover(startup=True)
-        self.assertTrue((work / "restore-a").is_dir())
-        self.assertTrue((work / "prove-b").is_dir())
-        cache.recover()
         self.assertFalse((work / "restore-a").exists())
+        self.assertTrue((work / "restore-live").is_dir())
         self.assertTrue((work / "prove-b").is_dir())
+        cache.restoring.discard("restore-live")
         temps()
         cache.recover(startup=True)
-        self.assertFalse((work / "restore-a").exists())
-        self.assertFalse((work / "prove-b").exists())
+        self.assertEqual(sorted(p.name for p in work.iterdir() if p.name.startswith(("restore-", "prove-"))), [])
         self.assertTrue(cache.restore_slot.acquire(blocking=False))
         cache.restore_slot.release()
 
