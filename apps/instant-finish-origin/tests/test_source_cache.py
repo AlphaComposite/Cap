@@ -17,6 +17,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -391,7 +392,7 @@ class SourceCacheTests(unittest.TestCase):
         delete_seen = []
         original = self.directory / "original.mp4"
         decode = lib_audio.TIMESTAMPED_PCM
-        lib_audio.prepare_presentation(original, decode=decode)
+        lib_audio.prepare_presentation(original, decode=decode, video_duration=Fraction(2))
         timestamped = (lib_audio.presentation_pcm_path(original, decode),
                        lib_audio.presentation_meta_path(original, decode))
         audio_index = lib_audio.index_path(original).read_bytes()

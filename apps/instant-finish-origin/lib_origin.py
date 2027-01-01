@@ -1138,7 +1138,9 @@ class Origin:
         if expected_rev is not None:
             choices.append((SEGMENT_PLAN_VERSION, "2", "23"))
             choices.extend((version, threads, "18") for version in (SEGMENT_PLAN_VERSION, 2) for threads in (None, "4"))
-        decoders = lib_audio.presentation_decoders(self.audio_source, self.audio_index, bound=expected_rev is not None)
+        video_end = max((tick + max(dur, 0) for tick, dur in zip(ticks, durs)), default=0)
+        video_duration = Fraction(video_end, self.profile.timescale)
+        decoders = lib_audio.presentation_decoders(self.audio_source, video_duration, bound=expected_rev is not None)
         encodings = ((decode, *choice) for decode in decoders for choice in choices)
         for decode, version, threads, crf in encodings:
             self.profile = Profile(self.profile.timescale, self.profile.width, self.profile.height, threads, crf)
@@ -1151,7 +1153,7 @@ class Origin:
             raise CacheIntegrityError("intent mismatch")
         self.pcm_decode = decode
         if self.pcm_decode is not None:
-            lib_audio.prepare_presentation(self.audio_source, decode=self.pcm_decode)
+            lib_audio.prepare_presentation(self.audio_source, decode=self.pcm_decode, video_duration=video_duration)
         self.namespace = f"{self.mezz_sha256}/{self.audio_sha256}/{self.rev}/{self.encoder_hash}"
         self.segments = plan_segments(ranges, self.ticks, self.durs, self.profile.timescale, self._keyframes, self.segment_plan_version)
         self.timeline = lib_audio.plan_timeline(ranges, self.ticks, self.durs, self.profile.timescale)

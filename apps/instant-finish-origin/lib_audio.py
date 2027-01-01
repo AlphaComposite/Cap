@@ -15,12 +15,14 @@ import json
 import math
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +31,7 @@ from storage import atomic_write
 
 SR = 48000
 _PRESENTATION_AUDIO_STREAM = "0:a:0"
+_AUDIO_FRAME = re.compile(rb"\[Parsed_ashowinfo_\d+ @ [^\]]+\] n:\d+ pts:(\S+) .*? rate:(\d+) nb_samples:(\d+)")
 FRAME = 1024
 TIMESTAMPED_PCM = "packet-timestamps-v1"
 PRE_FRAMES = 2
@@ -89,6 +92,15 @@ class AudioIndex:
 
     def presentation_origin(self, packet: int) -> int:
         return int(self.pts[packet])
+
+
+@dataclass(frozen=True)
+class AudioClock:
+    codec: str
+    rate: int
+    end_sample: int
+    gaps: int
+    overlaps: int
 
 
 @dataclass(frozen=True)
@@ -352,33 +364,65 @@ def probe_audio_rate(source: Path) -> int:
     return int(text[0].strip())
 
 
-def has_timestamp_discontinuity(source: Path, index: AudioIndex) -> bool:
-    result = limits.run_cmd(
-        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
-         "stream=codec_name,sample_rate,time_base", "-of", "json", str(source)],
+def probe_audio_clock(source: Path, video_duration: Fraction) -> AudioClock:
+    timeout = limits.timeout_for_duration(min(video_duration, limits.MAX_DURATION_S))
+    return _probe_audio_clock(source, _sha256(source), timeout)
+
+
+@lru_cache(maxsize=32)
+def _probe_audio_clock(source: Path, _source_sha: str, timeout: float) -> AudioClock:
+    stream = limits.run_cmd(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+         "-of", "csv=p=0", str(source)],
         limits.PROBE_TIMEOUT_S, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
     )
-    stream = json.loads(result.stdout)["streams"][0]
-    if stream["codec_name"] != "aac":
-        return False
-    rate = int(stream["sample_rate"])
-    time_base = Fraction(stream["time_base"])
-    # MP4 can stretch a packet's reported duration across a gap. AAC-LC still decodes 1024 samples.
-    steps = np.diff(index.pts) * time_base.numerator * rate
-    frame = FRAME * time_base.denominator
-    return bool(np.any((steps > 2 * frame) | (steps < 0)))
+    decoded = limits.run_cmd(
+        ["ffmpeg", "-hide_banner", "-loglevel", "info", "-nostats", "-nostdin", "-copyts", "-i", str(source),
+         "-map", _PRESENTATION_AUDIO_STREAM, "-vn", "-af", "asettb=1/sr,ashowinfo", "-f", "null", "-"],
+        timeout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
+    )
+    if decoded.returncode:
+        raise AudioRejected(decoded.stderr.decode("utf-8", "replace")[-2000:])
+    rate = None
+    end = 0
+    previous_end = None
+    gaps = overlaps = 0
+    for frame in _AUDIO_FRAME.finditer(decoded.stderr):
+        pts, input_rate, samples = frame.groups()
+        if pts == b"NOPTS":
+            raise AudioRejected(f"refusing decoded audio without presentation timestamps: {source.name}")
+        frame_rate = int(input_rate)
+        if rate is not None and rate != frame_rate:
+            raise AudioRejected(f"refusing decoded audio with a variable sample rate: {source.name}")
+        rate = frame_rate
+        start = int(pts)
+        if previous_end is not None:
+            delta = start - previous_end
+            gaps += delta > FRAME
+            overlaps += delta < -FRAME
+        previous_end = start + int(samples)
+        end = max(end, previous_end)
+    if rate is None:
+        raise AudioRejected(f"refusing source with no decodable audio frames: {source.name}")
+    return AudioClock(stream.stdout.decode("ascii").strip(), rate, math.ceil(Fraction(end * SR, rate)), gaps, overlaps)
 
 
-def presentation_decoders(source: Path, index: AudioIndex, *, bound: bool) -> Iterator[str | None]:
+def has_timestamp_discontinuity(source: Path, video_duration: Fraction) -> bool:
+    clock = probe_audio_clock(source, video_duration)
+    return clock.codec == "aac" and bool(clock.gaps or clock.overlaps)
+
+
+def presentation_decoders(source: Path, video_duration: Fraction, *, bound: bool) -> Iterator[str | None]:
     if bound:
         yield None
-    if has_timestamp_discontinuity(source, index):
         yield TIMESTAMPED_PCM
-    elif not bound:
-        yield None
+    else:
+        yield TIMESTAMPED_PCM if has_timestamp_discontinuity(source, video_duration) else None
 
 
-def _reusable_presentation(dest: Path, meta: Path, source_sha: str, decode: str | None = None) -> dict | None:
+def _reusable_presentation(
+    dest: Path, meta: Path, source_sha: str, decode: str | None = None, *, max_samples: int | None = None,
+) -> dict | None:
     if not dest.is_file() or not meta.is_file():
         return None
     try:
@@ -392,6 +436,8 @@ def _reusable_presentation(dest: Path, meta: Path, source_sha: str, decode: str 
         return None
     samples = record.get("samples")
     if isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0:
+        return None
+    if max_samples is not None and (samples > max_samples or record.get("strict_decode") is not True):
         return None
     if dest.stat().st_size != samples * 8:
         return None
@@ -407,17 +453,26 @@ def _reusable_presentation(dest: Path, meta: Path, source_sha: str, decode: str 
     return record
 
 
-def presentation_decode_command(source: Path, dest: str, decode: str | None = None) -> list[str]:
-    clock = ["-copyts"] if decode else []
-    # Hard compensation inserts silence and discards the leading samples of later, overlapping frames.
-    sync = ["-af", "aresample=async=1:min_comp=0.00002:min_hard_comp=0.00002:first_pts=0"] if decode else []
+def presentation_decode_command(source: Path, dest: str, *, max_samples: int | None = None) -> list[str]:
+    clock = []
+    sync = []
+    if max_samples is not None:
+        clock = ["-xerror", "-copyts"]
+        # Bound timestamps before resampling can expand a gap, then bound the resampled PCM itself.
+        sync = [
+            "-af", f"atrim=end={max_samples / SR:.9f},"
+            f"aresample={SR}:async=1:min_comp=0.00002:min_hard_comp=0.00002:first_pts=0,"
+            f"atrim=end_sample={max_samples}",
+        ]
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *clock, "-i", str(source),
         "-map", "0:a:0", "-vn", *sync, "-ac", "2", "-ar", str(SR), "-f", "f32le", dest,
     ]
 
 
-def prepare_presentation(source: Path, *, decode: str | None = None) -> dict:
+def prepare_presentation(
+    source: Path, *, decode: str | None = None, video_duration: Fraction | None = None,
+) -> dict:
     """One full-file decode. Sample i is presentation time i/SR. Not a request path.
 
     Editor-open reuses the PCM when its prep record is still bound to this source
@@ -427,27 +482,43 @@ def prepare_presentation(source: Path, *, decode: str | None = None) -> dict:
     dest = presentation_pcm_path(source, decode)
     meta = presentation_meta_path(source, decode)
     source_sha = _sha256(source)
-    reused = _reusable_presentation(dest, meta, source_sha, decode)
+    max_samples = None
+    if decode is not None:
+        if video_duration is None or video_duration <= 0:
+            raise ValueError("timestamped audio requires an admitted video duration")
+        admitted = min(video_duration, limits.MAX_DURATION_S)
+        max_samples = math.floor(admitted * SR) + TAIL_SILENCE_MAX
+        clock = probe_audio_clock(source, video_duration)
+        if clock.end_sample > max_samples:
+            raise AudioRejected("decoded audio exceeds the admitted video duration plus its tail allowance")
+        rate = clock.rate
+        timeout = limits.timeout_for_duration(admitted)
+    reused = _reusable_presentation(dest, meta, source_sha, decode, max_samples=max_samples)
     if reused is not None:
         reused = dict(reused)
         reused["reused"] = True
         return reused
-    rate = probe_audio_rate(source)
+    if max_samples is None:
+        rate = probe_audio_rate(source)
     policy = audio_rate_policy(rate)
     started = time.perf_counter()
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
+        if max_samples is None:
+            timeout = limits.timeout_for_source(source)
         result = subprocess.run(
-            presentation_decode_command(source, str(tmp), decode),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
+            presentation_decode_command(source, str(tmp), max_samples=max_samples),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=timeout,
         )
-        if result.returncode:
+        if result.returncode or (max_samples is not None and result.stderr):
             raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
         private(tmp)
         nbytes = tmp.stat().st_size
         if nbytes % 8:
             raise RuntimeError(f"presentation pcm length {nbytes} is not a stereo frame")
+        if max_samples is not None and not 0 < nbytes <= max_samples * 8:
+            raise AudioRejected("timestamped PCM is empty or exceeds the admitted video duration plus its tail allowance")
         record = {
             "pcm": dest.name,
             "pcm_sha256": _sha256_fresh(tmp),
@@ -459,8 +530,9 @@ def prepare_presentation(source: Path, *, decode: str | None = None) -> dict:
             "source_sha256": source_sha,
             "audio_stream": _PRESENTATION_AUDIO_STREAM,
         }
-        if decode:
+        if decode is not None:
             record["decode"] = decode
+            record["strict_decode"] = True
         os.replace(tmp, dest)
         key = str(dest)
         _SHA.pop(key, None)

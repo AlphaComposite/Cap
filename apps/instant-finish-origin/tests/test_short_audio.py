@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
@@ -140,7 +141,7 @@ class ShortAudio(unittest.TestCase):
                 check=True, timeout=30,
             )
             lib_audio.prepare_presentation(source)
-            lib_audio.prepare_presentation(source, decode=lib_audio.TIMESTAMPED_PCM)
+            lib_audio.prepare_presentation(source, decode=lib_audio.TIMESTAMPED_PCM, video_duration=Fraction(1))
             legacy, _ = lib_audio.load_presentation(source)
             aligned, _ = lib_audio.load_presentation(source, lib_audio.TIMESTAMPED_PCM)
             self.assertEqual(len(legacy), 4096)
