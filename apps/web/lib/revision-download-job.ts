@@ -27,6 +27,7 @@ export const DOWNLOAD_MAX_POLLS = 240;
 export const DOWNLOAD_MAX_FAILED_CYCLES = 3;
 export const DOWNLOAD_FAILED_COOLDOWN_MS = 30 * 60 * 1000;
 export const SUPERSEDED_CHECK_MS = 15_000;
+export const SUPERSEDED_MAX_READS = 2;
 
 const DOWNLOAD_POLL_MS = 5_000;
 const DOWNLOAD_BACKOFF_MS = [
@@ -395,26 +396,44 @@ async function finishDownload(
 	const stillCurrent = () =>
 		publicationPointsAt(database, claimed.payload).catch(() => true);
 	const superseded = new AbortController();
-	// One read at a time: the next poll is scheduled only after the previous read settles, and none after exit.
+	// The next poll is scheduled once the read settles or has waited SUPERSEDED_CHECK_MS, whichever comes first, so a
+	// stalled read cannot stop later checks. At most SUPERSEDED_MAX_READS reads are outstanding; none start after exit.
 	let watching = true;
+	let outstanding = 0;
 	let watcher: ReturnType<typeof setTimeout> | undefined;
-	const poll = () => {
-		watcher = setTimeout(() => {
-			void publicationPointsAt(database, claimed.payload)
-				.then((current) => {
-					if (!current) {
-						const error = new Error("Revision superseded");
-						error.name = "RevisionSuperseded";
-						superseded.abort(error);
-					}
-				})
-				.catch(() => {})
-				.finally(() => {
-					if (watching && !superseded.signal.aborted) poll();
-				});
-		}, SUPERSEDED_CHECK_MS);
+	const schedule = () => {
+		if (watching && !superseded.signal.aborted)
+			watcher = setTimeout(tick, SUPERSEDED_CHECK_MS);
 	};
-	poll();
+	const tick = () => {
+		if (outstanding >= SUPERSEDED_MAX_READS) {
+			schedule();
+			return;
+		}
+		let advanced = false;
+		const advance = () => {
+			if (advanced) return;
+			advanced = true;
+			clearTimeout(watcher);
+			schedule();
+		};
+		outstanding += 1;
+		void publicationPointsAt(database, claimed.payload)
+			.then((current) => {
+				if (!current) {
+					const error = new Error("Revision superseded");
+					error.name = "RevisionSuperseded";
+					superseded.abort(error);
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				outstanding -= 1;
+				advance();
+			});
+		watcher = setTimeout(advance, SUPERSEDED_CHECK_MS);
+	};
+	schedule();
 	try {
 		const [revision] = await database
 			.select({

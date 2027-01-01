@@ -51,6 +51,7 @@ import type { DownloadReceipt } from "@/lib/revision-download-artifact";
 import {
 	pendingRevisionDownloads,
 	SUPERSEDED_CHECK_MS,
+	SUPERSEDED_MAX_READS,
 	sweepRevisionDownloads as startSweep,
 	drainRevisionDownloads as sweepRevisionDownloads,
 } from "@/lib/revision-download-job";
@@ -395,40 +396,58 @@ describe("post-await durable job completion fencing", () => {
 			}
 		},
 	);
-	it("never overlaps publication reads when one is slower than the poll interval", async () => {
+	// The database layer awaits the read, so a stalled read is a promise that never settles.
+	type ReadImpl = Parameters<
+		ReturnType<typeof workerDb>["readPublication"]["mockImplementation"]
+	>[0];
+	const stalledRead = (() => new Promise(() => {})) as unknown as ReadImpl;
+	const origin = () => ({
+		prepareRevision: vi.fn(),
+		selectFrames: vi.fn(),
+		fetchArtifact: vi.fn(),
+		requestDownload: async () => ({ status: 200 }),
+	});
+	it("still drops a superseded transfer after a publication read stalls", async () => {
+		vi.useFakeTimers();
+		const { app, state, readPublication, saveNextRevision } = workerDb();
+		const paused = pauseTransfer("MP4");
+		const run = sweepRevisionDownloads(app, { origin: origin() });
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			readPublication.mockImplementationOnce(stalledRead);
+			await vi.advanceTimersByTimeAsync(SUPERSEDED_CHECK_MS);
+			expect(paused.signal?.aborted).toBe(false);
+			saveNextRevision();
+			await vi.advanceTimersByTimeAsync(2 * SUPERSEDED_CHECK_MS + 1);
+			expect(paused.signal?.reason).toMatchObject({
+				name: "RevisionSuperseded",
+			});
+			await run;
+			expect(state.next).toEqual({ ready: true, receipt: nextReceipt });
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			paused.release();
+			await run;
+			vi.useRealTimers();
+		}
+	});
+	it("caps outstanding publication reads while the database stalls", async () => {
 		vi.useFakeTimers();
 		const { app, state, readPublication } = workerDb();
 		const paused = pauseTransfer("MP4");
-		const run = sweepRevisionDownloads(app, {
-			origin: {
-				prepareRevision: vi.fn(),
-				selectFrames: vi.fn(),
-				fetchArtifact: vi.fn(),
-				requestDownload: async () => ({ status: 200 }),
-			},
-		});
+		const run = sweepRevisionDownloads(app, { origin: origin() });
 		try {
 			await vi.advanceTimersByTimeAsync(0);
 			const before = readPublication.mock.calls.length;
-			const real = readPublication.getMockImplementation();
-			// The database layer awaits the read, so a slow read is a promise that settles after three poll intervals.
-			type ReadImpl = Parameters<
-				typeof readPublication.mockImplementationOnce
-			>[0];
-			const slowRead = (...args: unknown[]) =>
-				new Promise((resolve) =>
-					setTimeout(
-						() => resolve((real as (...a: unknown[]) => unknown)(...args)),
-						3 * SUPERSEDED_CHECK_MS,
-					),
-				);
-			readPublication.mockImplementationOnce(slowRead as unknown as ReadImpl);
-			await vi.advanceTimersByTimeAsync(4 * SUPERSEDED_CHECK_MS);
-			expect(readPublication.mock.calls.length).toBe(before + 1);
-			await vi.advanceTimersByTimeAsync(SUPERSEDED_CHECK_MS);
-			expect(readPublication.mock.calls.length).toBe(before + 2);
+			const real = readPublication.getMockImplementation() as ReadImpl;
+			readPublication.mockImplementation(stalledRead);
+			await vi.advanceTimersByTimeAsync(10 * SUPERSEDED_CHECK_MS);
+			expect(readPublication.mock.calls.length - before).toBe(
+				SUPERSEDED_MAX_READS,
+			);
 			expect(paused.signal?.aborted).toBe(false);
 
+			readPublication.mockImplementation(real);
 			paused.release();
 			await run;
 			expect(state.receipt).toEqual(receipt);
