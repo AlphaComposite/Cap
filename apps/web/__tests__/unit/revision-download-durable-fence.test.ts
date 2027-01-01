@@ -411,15 +411,16 @@ describe("post-await durable job completion fencing", () => {
 			await vi.advanceTimersByTimeAsync(0);
 			const before = readPublication.mock.calls.length;
 			const real = readPublication.getMockImplementation();
-			readPublication.mockImplementationOnce(
-				(...args: unknown[]) =>
-					new Promise((resolve) =>
-						setTimeout(
-							() => resolve((real as (...a: unknown[]) => unknown)(...args)),
-							3 * SUPERSEDED_CHECK_MS,
-						),
+			// The database layer awaits the read, so a slow read is a promise that settles after three poll intervals.
+			type ReadImpl = Parameters<typeof readPublication.mockImplementationOnce>[0];
+			const slowRead = (...args: unknown[]) =>
+				new Promise((resolve) =>
+					setTimeout(
+						() => resolve((real as (...a: unknown[]) => unknown)(...args)),
+						3 * SUPERSEDED_CHECK_MS,
 					),
-			);
+				);
+			readPublication.mockImplementationOnce(slowRead as unknown as ReadImpl);
 			await vi.advanceTimersByTimeAsync(4 * SUPERSEDED_CHECK_MS);
 			expect(readPublication.mock.calls.length).toBe(before + 1);
 			await vi.advanceTimersByTimeAsync(SUPERSEDED_CHECK_MS);
