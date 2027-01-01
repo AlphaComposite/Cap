@@ -407,13 +407,8 @@ class SourceCacheTests(unittest.TestCase):
             return disk_delete(path, *args, **kwargs)
 
         def unlocked_sync(path):
-            commit = path == self.app.cache / "source-cache-work" and any(
-                entry.name.startswith("evict-") for entry in path.iterdir()
-            )
-            for key in (CACHE_ID, f"a1:{self.a1}"):
+            for key in (CACHE_ID, f"a1:{self.a1}", f"use:{CACHE_ID}", f"video-use:{VIDEO}"):
                 self.assertFalse(self.app._source_prepare_lock(key).locked(), path)
-            for key in (f"use:{CACHE_ID}", f"video-use:{VIDEO}"):
-                self.assertEqual(self.app._source_prepare_lock(key).locked(), commit, path)
             disk_sync(path)
 
         with (
@@ -783,6 +778,90 @@ class SourceCacheTests(unittest.TestCase):
             self.assertEqual(sweep.result(), "source-changed")
         self.assertEqual(self.directory.stat().st_ino, inode)
         self.assertEqual((self.directory / "mezz.mp4").read_bytes(), self.files["mezz.mp4"])
+
+    def test_database_only_rollback_after_final_writer_read_keeps_local_hls(self):
+        cache = self.setup_cache()
+        inode = self.directory.stat().st_ino
+        retained = "retainedrevision01"
+        ranges = [{"start": 0, "end": 2}]
+        origin = self.app._origin_for(VIDEO, CACHE_ID, ranges)
+        expected = origin.ensure_init()
+        self.app._persist_ranges(retained, ranges)
+        server._write_namespace(self.app.cache, retained, origin.rev)
+        del origin
+        self.age(self.directory)
+        self.app.store.put_revision(RevisionRow(retained, VIDEO, "retained", CACHE_ID, 1, "CURRENT"))
+        self.app.store.put_publication(PublicationRow(VIDEO, REVISION, 2, 1, 1, 2))
+        self.facts["currentHls"]["generation"] = 2
+
+        def verify(*args):
+            eligible = self.eviction_eligible(*args)
+            if not self.directory.exists():
+                self.assertTrue(eligible)
+                self.app.store.put_publication(PublicationRow(VIDEO, retained, 2, 2, 2, 1))
+            return eligible
+
+        with patch.object(self.app.store, "eviction_eligible", side_effect=verify):
+            self.assertEqual(self.evict(), "eligibility-changed")
+        with patch.object(cache, "_web", side_effect=OSError("pinned reader offline")):
+            status, body, _, _ = self.request("GET", f"/internal/revisions/{retained}/artifact/init.mp4")
+        self.assertEqual((status, body), (200, expected))
+        self.assertEqual(self.directory.stat().st_ino, inode)
+
+    def test_final_sync_admits_requests_without_holding_export_or_source_locks(self):
+        cache = self.setup_cache()
+        self.export_fixture()
+        work = self.app.cache / "source-cache-work"
+        entered, resume = threading.Event(), threading.Event()
+        sync_directory = source_cache._sync
+        locks = [self.app._source_prepare_lock(key) for key in
+                 (f"video-use:{VIDEO}", f"use:{CACHE_ID}", f"a1:{self.a1}")]
+        observed = []
+
+        def sync(path):
+            if path == work and any(path.glob("evict-v*")):
+                observed.extend(lock.locked() for lock in locks)
+                entered.set()
+                self.assertTrue(resume.wait(12))
+            return sync_directory(path)
+
+        def web(params):
+            if not self.directory.is_dir():
+                raise OSError("pinned reader offline")
+            return self.web(params)
+
+        with patch.object(source_cache, "_sync", side_effect=sync), patch.object(cache, "_web", side_effect=web):
+            pending, health, requests, decision = self.requests_during_eviction(
+                entered, resume, "POST", f"/internal/sources/{VIDEO}/prepare",
+                {"sourceId": CACHE_ID, "sourceKey": KEY},
+            )
+        self.assertEqual((pending, health[0]), (0, 200), health[1])
+        self.assertEqual(observed, [False, False, False])
+        self.assertEqual([status for status, _ in requests], [503] * 8)
+        self.assertEqual(decision, "evicted")
+
+    def test_commit_connection_loss_leaves_journal_reversible(self):
+        self.setup_cache()
+        inode = self.directory.stat().st_ino
+        pool = MagicMock()
+        connection = pool.acquire.return_value
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.side_effect = self.mysql_row
+        store = MySQLPublication("mysql://unused", pool)
+        observed = []
+
+        def lose_session():
+            work = self.app.cache / "source-cache-work"
+            observed.extend(path.name.startswith("pending-evict-") for path in work.iterdir())
+            observed.append(self.directory.exists())
+            raise OSError("commit connection lost")
+
+        connection.commit.side_effect = lose_session
+        with patch.object(self.app.store, "eviction_commit", store.eviction_commit, create=True):
+            self.assertEqual(self.evict(), "eligibility-unavailable")
+        self.assertEqual(observed, [True, False])
+        connection.rollback.assert_called_once()
+        self.assertEqual(self.directory.stat().st_ino, inode)
 
     def test_signed_prepare_restores_during_post_rename_check(self):
         cache = self.setup_cache()

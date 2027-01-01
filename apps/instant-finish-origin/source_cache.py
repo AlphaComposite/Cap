@@ -750,20 +750,32 @@ class SourceCache:
                 return "eligibility-unavailable", 0
             if not confirmed:
                 return "eligibility-changed", 0
-            with (nslock if exports else nullcontext()), video_lock, use_lock:
-                if (used() or self.active.get(cache_id) or lib_origin.source_encode_active(video_id)
-                        or any(os.path.lexists(path) for path in paths.values())):
-                    return "source-changed", 0
-                if time.monotonic() >= deadline:
-                    return "eligibility-changed", 0
-                commit = trash.with_name(TRASH_PREFIX + trash.name.removeprefix(PENDING_PREFIX))
-                trash.rename(commit)
-                try:
-                    _sync(work)
-                except OSError:
-                    commit.rename(trash)
-                    raise
-                committed = commit
+            try:
+                with (
+                    self.app.store.eviction_commit(video_id, facts, duplicate_key) as commit_eligible,
+                    ExitStack() as locks,
+                ):
+                    admission = (nslock, video_lock, use_lock) if exports else (video_lock, use_lock)
+                    for local_lock in admission:
+                        if not local_lock.acquire(blocking=False):
+                            return "source-changed", 0
+                        locks.callback(local_lock.release)
+                    if (used() or self.active.get(cache_id) or lib_origin.source_encode_active(video_id)
+                            or any(os.path.lexists(path) for path in paths.values())):
+                        return "source-changed", 0
+                    if not commit_eligible or time.monotonic() >= deadline:
+                        return "eligibility-changed", 0
+                    commit = trash.with_name(TRASH_PREFIX + trash.name.removeprefix(PENDING_PREFIX))
+            except Exception:
+                return "eligibility-unavailable", 0
+            # Keep the journal reversible until MySQL acknowledges the transaction that fenced the decision.
+            trash.rename(commit)
+            try:
+                _sync(work)
+            except OSError:
+                commit.rename(trash)
+                raise
+            committed = commit
         finally:
             if trash is not None and committed is None:
                 if detaching and trash.exists():

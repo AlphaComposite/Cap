@@ -6,6 +6,7 @@ import os
 import queue
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -94,6 +95,10 @@ class PublicationStore:
     def eviction_eligible(self, video_id: str, facts: dict, duplicate_key: str | None) -> bool:
         return False
 
+    @contextmanager
+    def eviction_commit(self, video_id: str, facts: dict, duplicate_key: str | None):
+        yield False
+
     def video(self, video_id: str) -> VideoRow | None:
         raise NotImplementedError
 
@@ -127,6 +132,19 @@ class MemoryPublication(PublicationStore):
         self.sources: dict[str, SourceRow] = {}
         self.relocations: list[dict[str, str]] = []
         self.outbox: list[dict] = []
+        self._publication_lock = threading.Lock()
+
+    @contextmanager
+    def eviction_commit(self, video_id: str, facts: dict, duplicate_key: str | None):
+        with self._publication_lock:
+            row = self.publication(video_id)
+            expected = facts["currentHls"]
+            yield row is None or (
+                row.current_revision_id == expected["revisionId"]
+                and row.current_generation == expected["generation"]
+                and row.publication_epoch == expected["publicationEpoch"]
+                and row.policy_epoch == expected["policyEpoch"]
+            )
 
     def video(self, video_id: str) -> VideoRow | None:
         return self.videos.get(video_id)
@@ -210,7 +228,8 @@ class MemoryPublication(PublicationStore):
         self.videos[row.video_id] = row
 
     def put_publication(self, row: PublicationRow) -> None:
-        self.pubs[row.video_id] = row
+        with self._publication_lock:
+            self.pubs[row.video_id] = row
 
     def put_revision(self, row: RevisionRow) -> None:
         self.revs[row.revision_id] = row
@@ -312,6 +331,30 @@ class MySQLPublication(PublicationStore):
             pool.release(conn)
 
     def eviction_eligible(self, video_id: str, facts: dict, duplicate_key: str | None) -> bool:
+        query, args = self._eviction_query(video_id, duplicate_key)
+        return self._eviction_matches(self._one(query, args, pool=self.eviction_pool), facts)
+
+    @contextmanager
+    def eviction_commit(self, video_id: str, facts: dict, duplicate_key: str | None):
+        query, args = self._eviction_query(video_id, duplicate_key)
+        pool = self.eviction_pool
+        conn = pool.acquire()
+        try:
+            conn.begin()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(query + " FOR SHARE NOWAIT", args)
+                    row = cur.fetchone()
+                yield self._eviction_matches(row, facts)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            pool.release(conn)
+
+    @staticmethod
+    def _eviction_query(video_id: str, duplicate_key: str | None) -> tuple[str, tuple]:
         query = (
             "SELECT p.currentRevisionId AS revisionId, r.generation, p.publicationEpoch, p.policyEpoch, "
             "v.owner_id AS ownerId, r.sourceId, SHA2(CAST(r.metadataSnapshot AS CHAR CHARACTER SET utf8mb4), 256) AS identity, "
@@ -338,7 +381,10 @@ class MySQLPublication(PublicationStore):
                 "IF(JSON_VALID(e.sourceId), e.sourceId, '{}'), '$.key'))=BINARY %s))"
             )
             args += (duplicate_key, duplicate_key, duplicate_key)
-        row = self._one(query, args, pool=self.eviction_pool)
+        return query, args
+
+    @staticmethod
+    def _eviction_matches(row: dict | None, facts: dict) -> bool:
         hls_keys = ("revisionId", "generation", "publicationEpoch", "policyEpoch", "ownerId", "sourceId",
                     "identity", "databaseId")
         return bool(row and {key: row[key] for key in hls_keys} == facts["currentHls"]
