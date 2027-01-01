@@ -452,6 +452,7 @@ class OriginApp:
         self.sha_hashes = 0
         self.sha_hits = 0
         self.timings: list[tuple[float, dict]] = []
+        self.source_cache.recover()
 
     def handle(self, method: str, raw_path: str, headers) -> tuple[int, bytes | StreamedBody, str, dict[str, str]]:
         if method not in {"GET", "HEAD", "POST"}:
@@ -652,6 +653,7 @@ class OriginApp:
         video_id, source_id, sha, a1, name = match.groups()
         if name not in SOURCE_MEZZ_FILES:
             return self._text(404, b"not found")
+        self.source_cache.note_use(video_id)
         unavailable = self._text(409, b"prepared source unavailable")
         streams: dict[str, BinaryIO] = {}
         try:
@@ -968,6 +970,7 @@ class OriginApp:
         requested_intent = body.get("intentId")
         if requested_intent and row.intent_id not in {requested_intent, "pendinghash"} and row.intent_id != requested_intent:
             return self._json(409, {"error": "intent_mismatch"})
+        self.source_cache.note_use(video_id)
         sys.stderr.write(f"revision-prepare-start revision={revision_id}\n")
         sys.stderr.flush()
         spec_key = f"{source_id}:{lib_origin.canonical_spec(ranges).hex()}"
@@ -1104,6 +1107,7 @@ class OriginApp:
             return self._text(404, b"not found")
         if automatic and not self._download_current(row.video_id, revision_id):
             return self._text(409, b"superseded")
+        self.source_cache.note_use(row.video_id)
         ranges_path = self.cache / "revisions" / _safe(revision_id) / "ranges.json"
         if not ranges_path.is_file():
             return self._text(404, b"not found")
@@ -1702,6 +1706,7 @@ with http.open(request, timeout=15) as response:
             return self._text(400, b"bad request")
         if any(type(body.get(field)) is not int for field in ("generation", "publicationEpoch", "policyEpoch")):
             return self._text(400, b"bad request")
+        self.source_cache.note_use(video_id)
 
         def matches_current():
             snapshot = self.store.authorize(video_id, revision_id)
@@ -1809,6 +1814,7 @@ with http.open(request, timeout=15) as response:
             pub = self.store.publication(row.video_id)
             if pub is None or pub.current_revision_id != revision_id or pub.current_generation != row.generation or row.state != "CURRENT":
                 return self._text(404, b"not found")
+            self.source_cache.note_use(row.video_id)
             try:
                 durable = self._durable_artifact({"revision": row, "publication_epoch": pub.publication_epoch, "policy_epoch": pub.policy_epoch}, kind)
                 again = self._recheck(row.video_id, revision_id)

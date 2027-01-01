@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import math
@@ -37,8 +39,10 @@ RESTORE_SECONDS = 20 * 60
 SWEEP_SECONDS = 5 * 60
 HEX = re.compile(r"[a-f0-9]{64}")
 CACHE_ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
-PENDING_PREFIX = "pending-evict-"
-TRASH_PREFIX = "evict-v3-"
+PENDING_PREFIX = "pending-evict-v4-"
+TRASH_PREFIX = "evict-v4-"
+RETAINED_PREFIX = "retained-evict-v4-"
+JOURNAL = "journal.json"
 FINGERPRINT = "original.fingerprint.json"
 
 
@@ -78,6 +82,17 @@ def _record(path: Path, value: dict, *, durable: bool = False) -> None:
     if durable:
         _sync(path.parent)
         _sync(path.parent.parent)
+
+
+def _rename_back(saved: Path, original: Path) -> bool:
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    at_fdcwd, rename_noreplace = -100, 1
+    if renameat2(at_fdcwd, os.fsencode(saved), at_fdcwd, os.fsencode(original), rename_noreplace) == 0:
+        return True
+    error = ctypes.get_errno()
+    if error == errno.EEXIST:
+        return False
+    raise OSError(error, os.strerror(error), original)
 
 
 def _pin(value: dict) -> bool:
@@ -176,6 +191,7 @@ class SourceCache:
         self.restore_slot = threading.Lock()
         self.dirty: set[Path] = set()
         self.touching: set[Path] = set()
+        self.epochs: Counter[str] = Counter()
         self.cursor = None
 
     def root(self, cache_id: str) -> Path:
@@ -189,14 +205,24 @@ class SourceCache:
     def _use_lock(self, cache_id: str):
         return self.app._source_prepare_lock(f"use:{cache_id}")
 
-    def touch_source(self, root: Path, *, only_missing: bool = False) -> None:
-        self._touch(root, self._use_lock(root.name), only_missing=only_missing)
+    def note_use(self, video_id: str) -> None:
+        key = f"video-use:{video_id}"
+        with self.app._source_prepare_lock(key):
+            self.epochs[key] += 1
 
-    def _touch(self, root: Path, lock, *, only_missing: bool = False) -> None:
+    def touch_source(self, root: Path, *, only_missing: bool = False) -> None:
+        self._touch(root, f"use:{root.name}", only_missing=only_missing)
+
+    def _touch(self, root: Path, key: str, *, only_missing: bool = False) -> None:
+        lock = self.app._source_prepare_lock(key)
         with lock:
+            if not only_missing:
+                self.epochs[key] += 1
             if (root in self.touching or not root.is_dir()
                     or (only_missing and (root / LAST_USE).exists())):
                 return
+            if only_missing:
+                self.epochs[key] += 1
             self.touching.add(root)
         try:
             self.touch(root)
@@ -234,9 +260,11 @@ class SourceCache:
 
     @contextmanager
     def use(self, video_id: str, cache_id: str, *, key=None, sha=None):
+        video_key = f"video-use:{video_id}"
         lock = self._use_lock(cache_id)
         root = self.root(cache_id)
-        with lock:
+        with self.app._source_prepare_lock(video_key), lock:
+            self.epochs[video_key] += 1
             resident = root.is_dir()
             restore = not resident and self.marker(cache_id).exists()
             self.active[cache_id] += 1
@@ -255,7 +283,7 @@ class SourceCache:
     def use_namespace(self, a1: str) -> None:
         if not HEX.fullmatch(a1):
             return
-        self._touch(self.app.cache / "ns" / a1, self.app._source_prepare_lock(f"a1:{a1}"))
+        self._touch(self.app.cache / "ns" / a1, f"a1:{a1}")
 
     def _web(self, params: dict):
         endpoint = os.environ.get("ORIGIN_OBJECT_URL_ENDPOINT", "").rstrip("/")
@@ -480,11 +508,83 @@ class SourceCache:
         finally:
             self.app._lock.release()
 
+    def _rollback(self, trash: Path) -> None:
+        journal = _json(trash / JOURNAL)
+        root = self.root(journal["cacheId"])
+        a1 = journal["receipt"]["a1Digest"]
+        paths = journal["paths"]
+        if (not isinstance(paths, dict) or not HEX.fullmatch(a1)
+                or paths.get("source") != str(root.relative_to(self.app.cache))
+                or set(paths) not in ({"source"}, {"source", "0", "1"})):
+            raise ValueError("invalid source cache detach journal")
+        originals = {slot: self.app.cache / path for slot, path in paths.items()}
+        for slot, original in originals.items():
+            if slot != "source":
+                parts = original.relative_to(self.app.cache).parts
+                if (len(parts) != 6 or parts[:2] != ("ns", a1)
+                        or not all(HEX.fullmatch(part) for part in parts[2:5])
+                        or parts[-1] not in {"download.mp4", "download.mp4.bind.json"}):
+                    raise ValueError("invalid source cache download path")
+            parent = self.app.cache.resolve() / original.parent.relative_to(self.app.cache)
+            if original.parent.resolve() != parent:
+                raise ValueError("unexpected source cache parent")
+        if len(set(originals.values())) != len(originals):
+            raise ValueError("duplicate source cache download path")
+
+        conflicts = []
+        with (self.app._source_prepare_lock(root.name), self.app._source_prepare_lock(f"a1:{a1}"),
+              self._use_lock(root.name)):
+            for slot, original in originals.items():
+                saved = trash / slot
+                if os.path.lexists(saved) and not _rename_back(saved, original):
+                    conflicts.append(slot)
+        for parent in {path.parent for path in originals.values()}:
+            _sync(parent)
+        _sync(trash)
+        if conflicts:
+            trash.rename(trash.with_name(RETAINED_PREFIX + trash.name.removeprefix(PENDING_PREFIX)))
+            print(f"source-cache rollback-conflict cache={root.name} members={','.join(conflicts)}",
+                  file=sys.stderr, flush=True)
+        else:
+            (trash / JOURNAL).unlink()
+            trash.rmdir()
+        _sync(trash.parent)
+
+    def recover(self) -> None:
+        work = self.app.cache / "source-cache-work"
+        if not work.is_dir():
+            return
+        delete = os.environ.get("ORIGIN_SOURCE_CACHE_EVICTION") == "delete"
+        with os.scandir(work) as entries:
+            for entry in entries:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                trash = Path(entry.path)
+                try:
+                    if entry.name.startswith(PENDING_PREFIX):
+                        if (trash / JOURNAL).is_file():
+                            self._rollback(trash)
+                        else:
+                            trash.rmdir()
+                    elif entry.name.startswith(TRASH_PREFIX) or (delete and entry.name.startswith("evict-v3-")):
+                        _sync(work)
+                        shutil.rmtree(trash)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    print(f"source-cache recovery-failed journal={entry.name} reason={type(exc).__name__}",
+                          file=sys.stderr, flush=True)
+
     def evict(self, video_id: str, cache_id: str, facts: dict, *, deadline: float | None = None) -> tuple[str, int]:
         if deadline is None:
             deadline = time.monotonic() + SWEEP_SECONDS
         root = self.root(cache_id)
         lock = self.app._source_prepare_lock(cache_id)
+        video_key = f"video-use:{video_id}"
+        video_lock = self.app._source_prepare_lock(video_key)
+        use_key = f"use:{cache_id}"
+        use_lock = self._use_lock(cache_id)
+        with video_lock, use_lock:
+            video_epoch = self.epochs[video_key]
+            use_epoch = self.epochs[use_key]
         report = os.environ.get("ORIGIN_SOURCE_CACHE_EVICTION") != "delete"
         if not lock.acquire(blocking=False):
             return "in-flight", 0
@@ -510,6 +610,10 @@ class SourceCache:
         if (not HEX.fullmatch(a1) or not HEX.fullmatch(sha) or set(mezz["files"]) != set(MEZZ_FILES)
                 or not all(_pin(pin) for pin in mezz["files"].values()) or mezz["files"]["mezz.mp4"]["sha256"] != a1):
             return "receipt-mismatch", 0
+        ns_key = f"a1:{a1}"
+        nslock = self.app._source_prepare_lock(ns_key)
+        with nslock:
+            ns_epoch = self.epochs[ns_key]
         original = facts.get("original")
         if not original or not _pin(original) or original["sha256"] != sha:
             return "no-pinned-original-or-relocating", 0
@@ -574,31 +678,44 @@ class SourceCache:
 
         nsroot = self.app.cache / "ns" / a1
         nsuse = nsroot / LAST_USE
-        nslock = self.app._source_prepare_lock(f"a1:{a1}")
-        use_lock = self._use_lock(cache_id)
         ns_identity = None
         if exports:
-            self._touch(nsroot, nslock, only_missing=True)
+            self._touch(nsroot, ns_key, only_missing=True)
             ns_identity = _identity(nsuse.lstat())
             if not self.old(nsroot):
                 return "download-last-use", 0
         freed = sum(identity[3] for path, identity in (before | exports).items() if path != root)
         trash = None
+        detaching = False
+        committed = None
+        paths = {"source": root, **{str(index): path for index, path in enumerate(exports)}}
+
+        def used():
+            return (video_epoch != self.epochs[video_key] or use_epoch != self.epochs[use_key]
+                    or (bool(exports) and ns_epoch != self.epochs[ns_key]))
+
         if not report:
-            _record(self.marker(cache_id), receipt, durable=True)
+            receipt_path = self.marker(cache_id)
+            _record(receipt_path, receipt, durable=True)
             trash = Path(tempfile.mkdtemp(prefix=PENDING_PREFIX, dir=work))
-        moved = {}
-        confirmed = False
         try:
+            if trash is not None:
+                _record(trash / JOURNAL, {
+                    "cacheId": cache_id,
+                    "receipt": {"videoId": video_id, "liveKey": live_key, "sha256": sha, "a1Digest": a1,
+                                "recordSha256": sha256_file(receipt_path)},
+                    "paths": {slot: str(path.relative_to(self.app.cache)) for slot, path in paths.items()},
+                }, durable=True)
             for _ in range(2):
                 with ExitStack() as locks:
-                    for local_lock, busy in ((lock, "in-flight"), (nslock, "namespace-busy"), (use_lock, "in-flight")):
+                    for local_lock, busy in ((lock, "in-flight"), (nslock, "namespace-busy"),
+                                             (video_lock, "in-flight"), (use_lock, "in-flight")):
                         if not local_lock.acquire(blocking=False):
                             return busy, 0
                         locks.callback(local_lock.release)
                     if self.active.get(cache_id) or root in self.touching or lib_origin.source_encode_active(video_id):
                         return "in-flight", 0
-                    if root / LAST_USE in self.dirty or before != _snapshot(root):
+                    if root / LAST_USE in self.dirty or before != _snapshot(root) or used():
                         return "source-changed", 0
                     if exports != self._exports(a1, receipt["pcm"]["source_sha256"]):
                         return "download-changed", 0
@@ -617,15 +734,15 @@ class SourceCache:
                             return "eligibility-changed", 0
                         if trash is None:
                             return "would-evict", freed
-                        moved[root] = root.rename(trash / "source")
-                        for index, path in enumerate(exports):
-                            moved[path] = path.rename(trash / str(index))
+                        detaching = True
+                        for slot, path in paths.items():
+                            path.rename(trash / slot)
                         break
                 decoder.close()
             else:
                 return "in-memory", 0
-            parents = {path.parent for path in moved}
-            for directory in parents | {trash, work}:
+            _sync(trash)
+            for directory in {path.parent for path in paths.values()}:
                 _sync(directory)
             try:
                 confirmed = eligible()
@@ -633,39 +750,32 @@ class SourceCache:
                 return "eligibility-unavailable", 0
             if not confirmed:
                 return "eligibility-changed", 0
+            with (nslock if exports else nullcontext()), video_lock, use_lock:
+                if (used() or self.active.get(cache_id) or lib_origin.source_encode_active(video_id)
+                        or any(os.path.lexists(path) for path in paths.values())):
+                    return "source-changed", 0
+                if time.monotonic() >= deadline:
+                    return "eligibility-changed", 0
+                commit = trash.with_name(TRASH_PREFIX + trash.name.removeprefix(PENDING_PREFIX))
+                trash.rename(commit)
+                try:
+                    _sync(work)
+                except OSError:
+                    commit.rename(trash)
+                    raise
+                committed = commit
         finally:
-            if trash is not None and not confirmed:
-                if moved:
-                    with lock, nslock, use_lock:
-                        if not os.path.lexists(root):
-                            moved[root].rename(root)
-                            del moved[root]
-                        if (moved and root not in moved and nsroot not in self.touching and nsuse not in self.dirty
-                                and nsuse.exists() and ns_identity == _identity(nsuse.lstat())
-                                and all(not os.path.lexists(path) for path in moved)):
-                            for path, saved in list(moved.items()):
-                                saved.rename(path)
-                                del moved[path]
-                    for directory in {root.parent, trash, work, *(path.parent for path in exports)}:
-                        _sync(directory)
-                if not moved:
+            if trash is not None and committed is None:
+                if detaching and trash.exists():
+                    self._rollback(trash)
+                elif not detaching:
+                    (trash / JOURNAL).unlink(missing_ok=True)
                     trash.rmdir()
-        committed = trash.with_name(TRASH_PREFIX + trash.name.removeprefix(PENDING_PREFIX))
-        trash.rename(committed)
-        _sync(work)
         shutil.rmtree(committed)
         return "evicted", freed
 
     def sweep(self) -> None:
-        work = self.app.cache / "source-cache-work"
-        if os.environ.get("ORIGIN_SOURCE_CACHE_EVICTION") == "delete" and work.is_dir():
-            with os.scandir(work) as entries:
-                for entry in islice(entries, 4):
-                    if entry.name.startswith(TRASH_PREFIX) and entry.is_dir(follow_symlinks=False):
-                        try:
-                            shutil.rmtree(entry.path)
-                        except OSError as exc:
-                            print(f"source-cache delete-retry-failed reason={type(exc).__name__}", file=sys.stderr, flush=True)
+        self.recover()
         mapped = self.app.cache / "by-video"
         if self.cursor is None:
             if not mapped.is_dir():

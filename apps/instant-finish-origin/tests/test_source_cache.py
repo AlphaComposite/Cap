@@ -6,7 +6,9 @@ import io
 import json
 import mmap
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,67 @@ OLD = NOW - 14 * 24 * 60 * 60 - 1
 
 def pin(data, name):
     return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "versionId": f"pinned-{name}"}
+
+
+def evict_until_killed(cache_dir, objects_dir, facts_json, stop_at):
+    facts = json.loads(facts_json)
+    store = MemoryPublication()
+    app = server.OriginApp(store, LocalObjectStore(Path(objects_dir)), Path(cache_dir), b"g" * 32, SERVICE, now=lambda: NOW)
+    cache = app.source_cache
+    original = (Path(objects_dir) / KEY).read_bytes()
+    rename, rmtree = Path.rename, shutil.rmtree
+    rename_back = getattr(source_cache, "_rename_back", None)
+
+    def stop(step):
+        if step == stop_at:
+            print(step, flush=True)
+            signal.pause()
+
+    def move(path, target):
+        if path.name == CACHE_ID:
+            stop("before-first-rename")
+        if Path(target).name.startswith("evict-"):
+            stop("before-commit")
+        result = rename(path, target)
+        if Path(target).parent.name.startswith("pending-evict-"):
+            stop(f"moved-{Path(target).name}")
+        if Path(target).name.startswith("evict-"):
+            stop("marked-committed")
+        if path.name == "source" and path.parent.name.startswith("pending-evict-"):
+            stop("rollback-source")
+        return result
+
+    def restore(saved, original):
+        restored = rename_back(saved, original)
+        if saved.name == "source":
+            stop("rollback-source")
+        return restored
+
+    def remove(path, *args, **kwargs):
+        if Path(path).name.startswith("evict-"):
+            stop("before-delete")
+            if stop_at == "during-delete":
+                (Path(path) / "source" / "mezz.mp4").unlink()
+                stop("during-delete")
+        return rmtree(path, *args, **kwargs)
+
+    def check(*_):
+        if not cache.root(CACHE_ID).exists():
+            stop("detached-and-synced")
+            return stop_at != "rollback-source"
+        return True
+
+    def web(_):
+        response = io.BytesIO(original)
+        response.status = 200
+        response.headers = {"Content-Length": str(len(original))}
+        return response
+
+    with (patch.object(Path, "rename", move), patch.object(shutil, "rmtree", remove),
+          patch.object(source_cache, "_rename_back", restore, create=True),
+          patch.object(store, "eviction_eligible", side_effect=check),
+          patch.object(cache, "facts", return_value=facts), patch.object(cache, "_web", side_effect=web)):
+        raise AssertionError(cache.evict(VIDEO, CACHE_ID, facts))
 
 
 class SourceCacheTests(unittest.TestCase):
@@ -149,6 +212,31 @@ class SourceCacheTests(unittest.TestCase):
 
     def evict(self):
         return self.app.source_cache.evict(VIDEO, CACHE_ID, self.facts)[0]
+
+    def export_fixture(self):
+        parts = (self.a1, self.sha, "a" * 64, "b" * 64)
+        download = self.app.cache.joinpath("ns", *parts, "download.mp4")
+        download.parent.mkdir(parents=True)
+        download.write_bytes(self.original)
+        bind = lib_origin.sidecar_path(download)
+        bind.write_text(json.dumps({"namespace": "/".join(parts), "size": len(self.original), "sha256": self.sha}))
+        self.facts["download"] = {**pin(self.original, "download.mp4"), "namespace": "/".join(parts)}
+        self.age(self.app.cache / "ns" / self.a1)
+        return download, bind
+
+    def kill_eviction(self, cache_dir, step):
+        script = "import sys; from test_source_cache import evict_until_killed; evict_until_killed(*sys.argv[1:])"
+        with subprocess.Popen([sys.executable, "-c", script, str(cache_dir), str(self.objects),
+                               json.dumps(self.facts), step], cwd=Path(__file__).parent,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                ready, _, _ = select.select([child.stdout], [], [], 30)
+                checkpoint = child.stdout.readline().decode().strip() if ready else ""
+            finally:
+                child.kill()
+                _, stderr = child.communicate(timeout=10)
+            self.assertEqual(checkpoint, step, stderr.decode())
+            self.assertEqual(child.returncode, -signal.SIGKILL, stderr.decode())
 
     def test_prepare_and_mezz_read_persist_app_use(self):
         self.assertEqual(json.loads((self.directory / ".last-use.json").read_text())["at"], NOW)
@@ -319,8 +407,13 @@ class SourceCacheTests(unittest.TestCase):
             return disk_delete(path, *args, **kwargs)
 
         def unlocked_sync(path):
-            for key in (CACHE_ID, f"use:{CACHE_ID}", f"a1:{self.a1}"):
+            commit = path == self.app.cache / "source-cache-work" and any(
+                entry.name.startswith("evict-") for entry in path.iterdir()
+            )
+            for key in (CACHE_ID, f"a1:{self.a1}"):
                 self.assertFalse(self.app._source_prepare_lock(key).locked(), path)
+            for key in (f"use:{CACHE_ID}", f"video-use:{VIDEO}"):
+                self.assertEqual(self.app._source_prepare_lock(key).locked(), commit, path)
             disk_sync(path)
 
         with (
@@ -585,14 +678,7 @@ class SourceCacheTests(unittest.TestCase):
 
     def test_post_rename_read_failure_restores_source_and_exports(self):
         cache = self.setup_cache()
-        parts = (self.a1, self.sha, "a" * 64, "b" * 64)
-        download = self.app.cache.joinpath("ns", *parts, "download.mp4")
-        download.parent.mkdir(parents=True)
-        download.write_bytes(self.original)
-        bind = lib_origin.sidecar_path(download)
-        bind.write_text(json.dumps({"namespace": "/".join(parts), "size": len(self.original), "sha256": self.sha}))
-        self.facts["download"] = {**pin(self.original, "download.mp4"), "namespace": "/".join(parts)}
-        self.age(self.app.cache / "ns" / self.a1)
+        download, bind = self.export_fixture()
         inode = self.directory.stat().st_ino
         detached_exports = []
 
@@ -609,6 +695,94 @@ class SourceCacheTests(unittest.TestCase):
         self.assertEqual(download.read_bytes(), self.original)
         self.assertTrue(bind.is_file())
         self.assertFalse(list((self.app.cache / "source-cache-work").iterdir()))
+
+    def test_startup_recovers_after_sigkill_at_detach_and_commit_steps(self):
+        self.setup_cache()
+        download, bind = self.export_fixture()
+        steps = {"before-first-rename": False, "moved-source": False, "moved-0": False, "moved-1": False,
+                 "detached-and-synced": False, "rollback-source": False, "before-commit": False, "marked-committed": True,
+                 "before-delete": True, "during-delete": True}
+        with tempfile.TemporaryDirectory() as isolated:
+            for step, committed in steps.items():
+                with self.subTest(step=step):
+                    restart_dir = Path(isolated) / step
+                    shutil.copytree(self.app.cache, restart_dir)
+                    root, mp4, sidecar = [restart_dir / path.relative_to(self.app.cache)
+                                          for path in (self.directory, download, bind)]
+                    inodes = [path.stat().st_ino for path in (root, mp4, sidecar)]
+                    self.kill_eviction(restart_dir, step)
+                    self.app.store.put_publication(PublicationRow(VIDEO, "unverified", 2, 2, 1, 2))
+                    with patch.dict(os.environ, {"ORIGIN_SOURCE_CACHE_EVICTION": "off"}):
+                        restarted = server.OriginApp(self.app.store, LocalObjectStore(self.objects), restart_dir,
+                                                     b"g" * 32, SERVICE, now=lambda: NOW)
+                    with (patch.object(self, "app", restarted),
+                          patch.object(restarted.source_cache, "_web", side_effect=OSError("pinned reader offline"))):
+                        status, body, _, _ = self.prepare()
+                    if committed:
+                        self.assertEqual(status, 503, body)
+                        self.assertIn(b"source_cache_restore_unavailable", body)
+                        self.assertFalse(any(path.exists() for path in (root, mp4, sidecar)))
+                    else:
+                        self.assertEqual(status, 200, body)
+                        self.assertTrue(all(path.exists() for path in (root, mp4, sidecar)))
+                        self.assertEqual([path.stat().st_ino for path in (root, mp4, sidecar)], inodes)
+                        self.assertEqual((root / "mezz.mp4").read_bytes(), self.files["mezz.mp4"])
+                        self.assertEqual(mp4.read_bytes(), self.original)
+                        self.assertEqual(sidecar.read_bytes(), bind.read_bytes())
+                    self.assertFalse(list((restart_dir / "source-cache-work").iterdir()))
+
+    def test_sweep_recovers_uncommitted_exports_without_replacing_recreated_paths(self):
+        cache = self.setup_cache()
+        download, bind = self.export_fixture()
+        inode = self.directory.stat().st_ino
+        export_inode = download.stat().st_ino
+        self.kill_eviction(self.app.cache, "detached-and-synced")
+        self.directory.mkdir()
+        self.age(self.directory, NOW)
+        replacement = self.directory.stat().st_ino
+        download.write_bytes(b"new download")
+        with patch.object(cache, "facts", return_value={}):
+            cache.sweep()
+        retained, = (self.app.cache / "source-cache-work").iterdir()
+        self.assertEqual(self.directory.stat().st_ino, replacement)
+        self.assertEqual((retained / "source").stat().st_ino, inode)
+        self.assertEqual(download.read_bytes(), b"new download")
+        self.assertEqual((retained / "0").stat().st_ino, export_inode)
+        self.assertTrue(bind.is_file())
+
+    def test_revision_prepare_after_final_writer_read_keeps_detached_source(self):
+        cache = self.setup_cache()
+        inode = self.directory.stat().st_ino
+        next_revision = "nextrevision01"
+        pub = PublicationRow(VIDEO, REVISION, 1, 1, 1, 1)
+        self.app.store.put_publication(pub)
+        self.app.store.put_revision(RevisionRow(next_revision, VIDEO, "intent", CACHE_ID, 2, "PREPARING"))
+        entered, resume = threading.Event(), threading.Event()
+
+        def verify(*args):
+            eligible = self.eviction_eligible(*args)
+            if not self.directory.exists():
+                entered.set()
+                self.assertTrue(resume.wait(12))
+            return eligible
+
+        with (patch.object(self.app.store, "eviction_eligible", side_effect=verify),
+              ThreadPoolExecutor(max_workers=1) as threads):
+            sweep = threads.submit(self.evict)
+            try:
+                self.assertTrue(entered.wait(10))
+                with patch.object(cache, "_web", side_effect=OSError("pinned reader offline")):
+                    status, body, _, _ = self.request("POST", f"/internal/revisions/{next_revision}/prepare", {
+                        "videoId": VIDEO, "sourceId": CACHE_ID, "keepRanges": [{"start": 0, "end": 2}],
+                    })
+                self.assertEqual(status, 503, body)
+                self.assertIn(b"source_cache_restore_unavailable", body)
+                self.app.store.put_publication(replace(pub, current_revision_id="unverified"))
+            finally:
+                resume.set()
+            self.assertEqual(sweep.result(), "source-changed")
+        self.assertEqual(self.directory.stat().st_ino, inode)
+        self.assertEqual((self.directory / "mezz.mp4").read_bytes(), self.files["mezz.mp4"])
 
     def test_signed_prepare_restores_during_post_rename_check(self):
         cache = self.setup_cache()
