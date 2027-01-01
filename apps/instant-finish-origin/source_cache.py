@@ -750,6 +750,8 @@ class SourceCache:
                 return "eligibility-unavailable", 0
             if not confirmed:
                 return "eligibility-changed", 0
+            commit = trash.with_name(TRASH_PREFIX + trash.name.removeprefix(PENDING_PREFIX))
+            promoted = False
             try:
                 with (
                     self.app.store.eviction_commit(video_id, facts, duplicate_key) as commit_eligible,
@@ -765,11 +767,15 @@ class SourceCache:
                         return "source-changed", 0
                     if not commit_eligible or time.monotonic() >= deadline:
                         return "eligibility-changed", 0
-                    commit = trash.with_name(TRASH_PREFIX + trash.name.removeprefix(PENDING_PREFIX))
+                    # Promote the journal while the FOR SHARE fence is held, so a publication writer cannot commit
+                    # between the eligibility read and the promotion. The fence only counts as held across the
+                    # rename if MySQL then acknowledges the transaction; otherwise the promotion is undone below.
+                    trash.rename(commit)
+                    promoted = True
             except Exception:
+                if promoted:
+                    commit.rename(trash)
                 return "eligibility-unavailable", 0
-            # Keep the journal reversible until MySQL acknowledges the transaction that fenced the decision.
-            trash.rename(commit)
             try:
                 _sync(work)
             except OSError:

@@ -841,6 +841,8 @@ class SourceCacheTests(unittest.TestCase):
         self.assertEqual(decision, "evicted")
 
     def test_commit_connection_loss_leaves_journal_reversible(self):
+        # The journal is promoted while the FOR SHARE fence is held; if MySQL then fails to acknowledge the
+        # transaction, the promotion is undone and the source is restored in place.
         self.setup_cache()
         inode = self.directory.stat().st_ino
         pool = MagicMock()
@@ -852,7 +854,7 @@ class SourceCacheTests(unittest.TestCase):
 
         def lose_session():
             work = self.app.cache / "source-cache-work"
-            observed.extend(path.name.startswith("pending-evict-") for path in work.iterdir())
+            observed.extend(path.name.startswith("evict-v4-") for path in work.iterdir())
             observed.append(self.directory.exists())
             raise OSError("commit connection lost")
 
@@ -862,6 +864,28 @@ class SourceCacheTests(unittest.TestCase):
         self.assertEqual(observed, [True, False])
         connection.rollback.assert_called_once()
         self.assertEqual(self.directory.stat().st_ino, inode)
+        self.assertEqual(list((self.app.cache / "source-cache-work").glob("evict-v4-*")), [])
+
+    def test_publication_writer_cannot_commit_between_fence_and_promotion(self):
+        # The journal must already be promoted when the fence transaction is acknowledged: nothing a writer commits
+        # after the acknowledgement can precede the promotion.
+        self.setup_cache()
+        pool = MagicMock()
+        connection = pool.acquire.return_value
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.side_effect = self.mysql_row
+        store = MySQLPublication("mysql://unused", pool)
+        at_commit = []
+
+        def acknowledge():
+            work = self.app.cache / "source-cache-work"
+            at_commit.extend(sorted(path.name.split("-")[0] for path in work.iterdir()))
+
+        connection.commit.side_effect = acknowledge
+        with patch.object(self.app.store, "eviction_commit", store.eviction_commit, create=True):
+            self.assertEqual(self.evict(), "evicted")
+        self.assertEqual(at_commit, ["evict"])
+        self.assertFalse(self.directory.exists())
 
     def test_signed_prepare_restores_during_post_rename_check(self):
         cache = self.setup_cache()
