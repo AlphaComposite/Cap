@@ -559,6 +559,44 @@ class SourceCacheTests(unittest.TestCase):
         self.assertFalse(source_cache._process_holds(Path("/proc/self"), inodes, lambda: False))
         self.assertTrue(source_cache._process_holds(Path("/proc/self"), inodes, lambda: True))
 
+    def test_busy_scan_streams_descriptor_tables_and_stops_at_the_deadline(self):
+        path = self.app.cache / "probe.bin"
+        path.write_bytes(b"x")
+        info = path.stat()
+        inodes = {(os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)}
+        extra = [open(os.devnull, "rb") for _ in range(300)]
+        real_scandir = os.scandir
+        yielded = []
+
+        class Counting:
+            def __init__(self, target):
+                self.inner = real_scandir(target)
+                self.fd_table = str(target).endswith("/fd")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+            def __iter__(self):
+                for entry in self.inner:
+                    if self.fd_table:
+                        yielded.append(entry.name)
+                    yield entry
+
+            def close(self):
+                self.inner.close()
+
+        checks = iter([False, False, False])
+        try:
+            with patch("os.scandir", side_effect=Counting):
+                self.assertTrue(source_cache._process_holds(Path("/proc/self"), inodes, lambda: next(checks, True)))
+        finally:
+            for f in extra:
+                f.close()
+        self.assertLess(len(yielded), 50)
+
     def test_wrong_pcm_digest_refuses_publication(self):
         cache = self.setup_cache()
         self.assertEqual(self.evict(), "evicted")

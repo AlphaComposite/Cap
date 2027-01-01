@@ -122,29 +122,37 @@ def _snapshot(root: Path) -> dict:
     return files
 
 
-def _process_holds(proc: Path, inodes: set, expired=lambda: False) -> bool:
-    # Raises ProcessLookupError/FileNotFoundError once the process has exited. Threads can have their own
-    # descriptor tables (CLOSE_RANGE_UNSHARE), so every task's table is read, not only the leader's.
-    # Returns True (busy) as soon as expired() does, at every descriptor and map line.
-    tables = [proc / "fd"]
+def _fd_tables(proc: Path):
+    # The leader's table, then every task's (threads can have their own, CLOSE_RANGE_UNSHARE). Streamed, so a caller
+    # checking a deadline between items never waits for a whole directory listing.
+    yield proc / "fd"
     try:
-        tables += [task / "fd" for task in (proc / "task").iterdir()]
+        with os.scandir(proc / "task") as tasks:
+            for task in tasks:
+                yield Path(task.path) / "fd"
     except FileNotFoundError:
-        pass
-    for table in tables:
+        return
+
+
+def _process_holds(proc: Path, inodes: set, expired=lambda: False) -> bool:
+    # Raises ProcessLookupError/FileNotFoundError once the process has exited. Returns True (busy) as soon as
+    # expired() does: checked for every task, descriptor and map line, with directories streamed by os.scandir.
+    for table in _fd_tables(proc):
+        if expired():
+            return True
         try:
-            entries = list(table.iterdir())
+            with os.scandir(table) as entries:
+                for entry in entries:
+                    if expired():
+                        return True
+                    try:
+                        info = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    if (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) in inodes:
+                        return True
         except (FileNotFoundError, ProcessLookupError):
             continue
-        for entry in entries:
-            if expired():
-                return True
-            try:
-                info = entry.stat()
-            except FileNotFoundError:
-                continue
-            if (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) in inodes:
-                return True
     with (proc / "maps").open("rb") as maps:
         for line in maps:
             if expired():
@@ -165,18 +173,19 @@ def _open_or_mapped(files: dict, deadline: float | None = None) -> bool:
     def expired() -> bool:
         return deadline is not None and time.monotonic() >= deadline
 
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
-            continue
-        if expired():
-            return True
-        try:
-            if _process_holds(proc, inodes, expired):
+    with os.scandir("/proc") as procs:
+        for entry in procs:
+            if expired():
                 return True
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except Exception:
-            return True
+            if not entry.name.isdigit():
+                continue
+            try:
+                if _process_holds(Path(entry.path), inodes, expired):
+                    return True
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except Exception:
+                return True
     with Path("/proc/locks").open() as locks:
         for line in locks:
             if expired():
@@ -405,9 +414,9 @@ class SourceCache:
             work.mkdir(mode=0o700, exist_ok=True)
             # Register the name before creating it, so concurrent temp cleanup can never remove this restore's dir.
             temp_name = f"restore-{uuid.uuid4().hex}"
+            registered = temp_name
             with self.restoring_lock:
                 self.restoring.add(temp_name)
-            registered = temp_name
             temp = work / temp_name
             temp.mkdir(mode=0o700)
             deadline = time.monotonic() + RESTORE_SECONDS
