@@ -412,7 +412,9 @@ describe("post-await durable job completion fencing", () => {
 			const before = readPublication.mock.calls.length;
 			const real = readPublication.getMockImplementation();
 			// The database layer awaits the read, so a slow read is a promise that settles after three poll intervals.
-			type ReadImpl = Parameters<typeof readPublication.mockImplementationOnce>[0];
+			type ReadImpl = Parameters<
+				typeof readPublication.mockImplementationOnce
+			>[0];
 			const slowRead = (...args: unknown[]) =>
 				new Promise((resolve) =>
 					setTimeout(
