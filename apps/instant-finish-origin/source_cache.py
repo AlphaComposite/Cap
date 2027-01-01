@@ -122,9 +122,10 @@ def _snapshot(root: Path) -> dict:
     return files
 
 
-def _process_holds(proc: Path, inodes: set) -> bool:
+def _process_holds(proc: Path, inodes: set, expired=lambda: False) -> bool:
     # Raises ProcessLookupError/FileNotFoundError once the process has exited. Threads can have their own
     # descriptor tables (CLOSE_RANGE_UNSHARE), so every task's table is read, not only the leader's.
+    # Returns True (busy) as soon as expired() does, at every descriptor and map line.
     tables = [proc / "fd"]
     try:
         tables += [task / "fd" for task in (proc / "task").iterdir()]
@@ -136,6 +137,8 @@ def _process_holds(proc: Path, inodes: set) -> bool:
         except (FileNotFoundError, ProcessLookupError):
             continue
         for entry in entries:
+            if expired():
+                return True
             try:
                 info = entry.stat()
             except FileNotFoundError:
@@ -144,6 +147,8 @@ def _process_holds(proc: Path, inodes: set) -> bool:
                 return True
     with (proc / "maps").open("rb") as maps:
         for line in maps:
+            if expired():
+                return True
             _, _, _, dev, inode, *_ = line.split(maxsplit=5)
             major, minor = dev.split(b":")
             if (int(major, 16), int(minor, 16), int(inode)) in inodes:
@@ -156,13 +161,17 @@ def _open_or_mapped(files: dict, deadline: float | None = None) -> bool:
     # outlive a use() block still count. A process that cannot be read counts as busy, and so does a scan that
     # reaches the sweep deadline before finishing (callers may hold admission locks).
     inodes = {(os.major(dev), os.minor(dev), ino) for dev, ino, *_ in files.values()}
+
+    def expired() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
     for proc in Path("/proc").iterdir():
         if not proc.name.isdigit():
             continue
-        if deadline is not None and time.monotonic() >= deadline:
+        if expired():
             return True
         try:
-            if _process_holds(proc, inodes):
+            if _process_holds(proc, inodes, expired):
                 return True
         except (FileNotFoundError, ProcessLookupError):
             continue
@@ -170,11 +179,14 @@ def _open_or_mapped(files: dict, deadline: float | None = None) -> bool:
             return True
     with Path("/proc/locks").open() as locks:
         for line in locks:
+            if expired():
+                return True
             fields = line.split()
             major, minor, inode = fields[6 if fields[1] == "->" else 5].split(":")
             if (int(major, 16), int(minor, 16), int(inode)) in inodes:
                 return True
-    return False
+    # A clear result always means the whole scan finished before the deadline.
+    return expired()
 
 
 def _pcm_identity(record: dict) -> dict:
@@ -430,13 +442,17 @@ class SourceCache:
             print(f"source-cache restore-failed video={video_id} reason={type(exc).__name__}", file=sys.stderr, flush=True)
             raise SourceRestoreUnavailable("source cache restore unavailable or failed integrity verification") from exc
         finally:
-            if temp is not None:
-                lib_audio.drop_source_cache(temp)
-                shutil.rmtree(temp, ignore_errors=True)
-            if registered is not None:
-                with self.restoring_lock:
-                    self.restoring.discard(registered)
-            self.restore_slot.release()
+            try:
+                if temp is not None:
+                    lib_audio.drop_source_cache(temp)
+                    shutil.rmtree(temp, ignore_errors=True)
+            finally:
+                # Always unregister and free the slot, even if teardown raises; a leftover temp is then an
+                # abandoned dir that the next recovery removes.
+                if registered is not None:
+                    with self.restoring_lock:
+                        self.restoring.discard(registered)
+                self.restore_slot.release()
 
     def _restore_audio(self, original: Path, mezz: Path, retained: dict, audio_index: dict) -> None:
         audio = lib_audio.audio_source_for(original, mezz)

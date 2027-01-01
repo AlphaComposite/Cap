@@ -529,6 +529,36 @@ class SourceCacheTests(unittest.TestCase):
                 self.assertFalse(list((self.app.cache / "source-cache-work").iterdir()))
         self.assertEqual(self.prepare()[0], 200)
 
+    def test_restore_teardown_failure_still_frees_slot_and_registration(self):
+        cache = self.setup_cache()
+        self.assertEqual(self.evict(), "evicted")
+        real_drop = lib_audio.drop_source_cache
+        calls = []
+
+        def failing_drop(path):
+            calls.append(path)
+            if path.name.startswith("restore-"):
+                raise MemoryError("teardown")
+            return real_drop(path)
+
+        with patch.object(lib_audio, "drop_source_cache", side_effect=failing_drop):
+            try:
+                cache.restore(VIDEO, CACHE_ID)
+            except MemoryError:
+                pass
+        self.assertTrue(any(p.name.startswith("restore-") for p in calls))
+        self.assertEqual(cache.restoring, set())
+        self.assertTrue(cache.restore_slot.acquire(blocking=False))
+        cache.restore_slot.release()
+
+    def test_busy_scan_stops_inside_a_process_at_the_deadline(self):
+        path = self.app.cache / "probe.bin"
+        path.write_bytes(b"x")
+        info = path.stat()
+        inodes = {(os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)}
+        self.assertFalse(source_cache._process_holds(Path("/proc/self"), inodes, lambda: False))
+        self.assertTrue(source_cache._process_holds(Path("/proc/self"), inodes, lambda: True))
+
     def test_wrong_pcm_digest_refuses_publication(self):
         cache = self.setup_cache()
         self.assertEqual(self.evict(), "evicted")
