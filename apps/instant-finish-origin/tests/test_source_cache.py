@@ -225,6 +225,9 @@ class SourceCacheTests(unittest.TestCase):
         return download, bind
 
     def kill_eviction(self, cache_dir, step):
+        # The child stands in for the only origin process; this test process must not hold the source open
+        # (eviction skips files any visible process holds).
+        lib_origin.close_source()
         script = "import sys; from test_source_cache import evict_until_killed; evict_until_killed(*sys.argv[1:])"
         with subprocess.Popen([sys.executable, "-c", script, str(cache_dir), str(self.objects),
                                json.dumps(self.facts), step], cwd=Path(__file__).parent,
@@ -288,6 +291,53 @@ class SourceCacheTests(unittest.TestCase):
         with path.open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_SH)
             self.assertEqual(self.evict(), "open-mapped-or-locked")
+
+    def test_keeps_file_held_by_another_process(self):
+        self.setup_cache()
+        path = self.directory / "original.mp4"
+        holders = {
+            "open": "f = open(sys.argv[1], 'rb')",
+            "mapped": "import mmap; g = open(sys.argv[1], 'rb'); f = mmap.mmap(g.fileno(), 0, access=mmap.ACCESS_READ); g.close()",
+        }
+        for kind, hold in holders.items():
+            with self.subTest(kind):
+                child = subprocess.Popen(
+                    [sys.executable, "-c", f"import sys, time\n{hold}\nprint('held', flush=True)\ntime.sleep(60)", str(path)],
+                    stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual(child.stdout.readline().strip(), "held")
+                    self.assertEqual(self.evict(), "open-mapped-or-locked")
+                    self.assertTrue(path.is_file())
+                finally:
+                    child.kill()
+                    child.wait()
+                    child.stdout.close()
+
+    def test_abandoned_restore_temps_are_removed_only_when_no_restore_runs(self):
+        cache = self.app.source_cache
+        work = self.app.cache / "source-cache-work"
+        work.mkdir(mode=0o700, exist_ok=True)
+
+        def temps():
+            for name in ("restore-a", "prove-b"):
+                (work / name).mkdir(exist_ok=True)
+                (work / name / "mezz.mp4").write_bytes(b"x")
+
+        temps()
+        with cache.restore_slot:
+            cache.recover()
+            cache.recover(startup=True)
+        self.assertTrue((work / "restore-a").is_dir())
+        self.assertTrue((work / "prove-b").is_dir())
+        cache.recover()
+        self.assertFalse((work / "restore-a").exists())
+        self.assertTrue((work / "prove-b").is_dir())
+        temps()
+        cache.recover(startup=True)
+        self.assertFalse((work / "restore-a").exists())
+        self.assertFalse((work / "prove-b").exists())
+        self.assertTrue(cache.restore_slot.acquire(blocking=False))
+        cache.restore_slot.release()
 
     def test_keeps_live_origin_even_after_dropping_cache_entry(self):
         self.setup_cache()

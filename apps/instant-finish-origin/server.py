@@ -452,7 +452,7 @@ class OriginApp:
         self.sha_hashes = 0
         self.sha_hits = 0
         self.timings: list[tuple[float, dict]] = []
-        self.source_cache.recover()
+        self.source_cache.recover(startup=True)
 
     def handle(self, method: str, raw_path: str, headers) -> tuple[int, bytes | StreamedBody, str, dict[str, str]]:
         if method not in {"GET", "HEAD", "POST"}:

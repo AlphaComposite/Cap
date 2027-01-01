@@ -121,21 +121,38 @@ def _snapshot(root: Path) -> dict:
     return files
 
 
-def _open_or_mapped(files: dict) -> bool:
-    inodes = {(os.major(dev), os.minor(dev), ino) for dev, ino, *_ in files.values()}
-    for entry in Path("/proc/self/fd").iterdir():
+def _process_holds(proc: Path, inodes: set) -> bool:
+    # Raises ProcessLookupError/FileNotFoundError once the process has exited; PermissionError propagates.
+    for entry in (proc / "fd").iterdir():
         try:
             info = entry.stat()
         except FileNotFoundError:
             continue
         if (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) in inodes:
             return True
-    with Path("/proc/self/maps").open() as maps:
+    with (proc / "maps").open() as maps:
         for line in maps:
             _, _, _, dev, inode, *_ = line.split(maxsplit=5)
             major, minor = dev.split(":")
             if (int(major, 16), int(minor, 16), int(inode)) in inodes:
                 return True
+    return False
+
+
+def _open_or_mapped(files: dict) -> bool:
+    # Every process the origin can see (its own PID namespace in production), so media subprocesses that
+    # outlive a use() block still count. A process whose descriptors cannot be read counts as busy.
+    inodes = {(os.major(dev), os.minor(dev), ino) for dev, ino, *_ in files.values()}
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if _process_holds(proc, inodes):
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            return True
     with Path("/proc/locks").open() as locks:
         for line in locks:
             fields = line.split()
@@ -554,10 +571,29 @@ class SourceCache:
             trash.rmdir()
         _sync(trash.parent)
 
-    def recover(self) -> None:
+    def _remove_abandoned_temps(self, work: Path, *, startup: bool) -> None:
+        # restore-* dirs belong to the one restore that holds restore_slot; remove them only while no restore
+        # runs. prove-* dirs may belong to an in-flight eviction, so only startup (nothing running) removes them.
+        prefixes = ("restore-", "prove-") if startup else ("restore-",)
+        if not self.restore_slot.acquire(blocking=False):
+            return
+        try:
+            with os.scandir(work) as entries:
+                for entry in entries:
+                    if entry.name.startswith(prefixes) and entry.is_dir(follow_symlinks=False):
+                        try:
+                            shutil.rmtree(entry.path)
+                        except OSError as exc:
+                            print(f"source-cache temp-cleanup-failed dir={entry.name} reason={type(exc).__name__}",
+                                  file=sys.stderr, flush=True)
+        finally:
+            self.restore_slot.release()
+
+    def recover(self, *, startup: bool = False) -> None:
         work = self.app.cache / "source-cache-work"
         if not work.is_dir():
             return
+        self._remove_abandoned_temps(work, startup=startup)
         with os.scandir(work) as entries:
             for entry in entries:
                 if not entry.is_dir(follow_symlinks=False):
