@@ -1,10 +1,12 @@
 """Read-only publication projection. A owns the tables; this process never writes them."""
 from __future__ import annotations
 
+import json
 import os
 import queue
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -90,6 +92,13 @@ class StagedRelocation:
 
 
 class PublicationStore:
+    def eviction_eligible(self, video_id: str, facts: dict, duplicate_key: str | None) -> bool:
+        return False
+
+    @contextmanager
+    def eviction_commit(self, video_id: str, facts: dict, duplicate_key: str | None):
+        yield False
+
     def video(self, video_id: str) -> VideoRow | None:
         raise NotImplementedError
 
@@ -123,6 +132,19 @@ class MemoryPublication(PublicationStore):
         self.sources: dict[str, SourceRow] = {}
         self.relocations: list[dict[str, str]] = []
         self.outbox: list[dict] = []
+        self._publication_lock = threading.Lock()
+
+    @contextmanager
+    def eviction_commit(self, video_id: str, facts: dict, duplicate_key: str | None):
+        with self._publication_lock:
+            row = self.publication(video_id)
+            expected = facts["currentHls"]
+            yield row is None or (
+                row.current_revision_id == expected["revisionId"]
+                and row.current_generation == expected["generation"]
+                and row.publication_epoch == expected["publicationEpoch"]
+                and row.policy_epoch == expected["policyEpoch"]
+            )
 
     def video(self, video_id: str) -> VideoRow | None:
         return self.videos.get(video_id)
@@ -206,7 +228,8 @@ class MemoryPublication(PublicationStore):
         self.videos[row.video_id] = row
 
     def put_publication(self, row: PublicationRow) -> None:
-        self.pubs[row.video_id] = row
+        with self._publication_lock:
+            self.pubs[row.video_id] = row
 
     def put_revision(self, row: RevisionRow) -> None:
         self.revs[row.revision_id] = row
@@ -294,16 +317,80 @@ class MySQLPublication(PublicationStore):
     def __init__(self, url: str, pool: ConnectionPool | None = None) -> None:
         self.url = url
         self.pool = pool or ConnectionPool(url)
+        self.eviction_pool = pool or ConnectionPool(url, size=1)
 
-    def _one(self, sql: str, args: tuple) -> dict | None:
-        conn = self.pool.acquire()
+    def _one(self, sql: str, args: tuple, *, pool: ConnectionPool | None = None) -> dict | None:
+        pool = pool or self.pool
+        conn = pool.acquire()
         try:
             with conn.cursor() as cur:
                 cur.execute(sql, args)
                 fetched = cur.fetchone()
                 return fetched if isinstance(fetched, dict) else None
         finally:
-            self.pool.release(conn)
+            pool.release(conn)
+
+    def eviction_eligible(self, video_id: str, facts: dict, duplicate_key: str | None) -> bool:
+        query, args = self._eviction_query(video_id, duplicate_key)
+        return self._eviction_matches(self._one(query, args, pool=self.eviction_pool), facts)
+
+    @contextmanager
+    def eviction_commit(self, video_id: str, facts: dict, duplicate_key: str | None):
+        query, args = self._eviction_query(video_id, duplicate_key)
+        pool = self.eviction_pool
+        conn = pool.acquire()
+        try:
+            conn.begin()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(query + " FOR SHARE NOWAIT", args)
+                    row = cur.fetchone()
+                yield self._eviction_matches(row, facts)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            pool.release(conn)
+
+    @staticmethod
+    def _eviction_query(video_id: str, duplicate_key: str | None) -> tuple[str, tuple]:
+        query = (
+            "SELECT p.currentRevisionId AS revisionId, r.generation, p.publicationEpoch, p.policyEpoch, "
+            "v.owner_id AS ownerId, r.sourceId, SHA2(CAST(r.metadataSnapshot AS CHAR CHARACTER SET utf8mb4), 256) AS identity, "
+            "@@global.server_uuid AS databaseId, s.liveKey, s.sha256, s.a1Digest, s.durableMezz "
+            "FROM video_publication p "
+            "JOIN edit_revision r ON r.revisionId=p.currentRevisionId AND BINARY r.videoId=BINARY p.videoId "
+            "JOIN origin_video v ON v.id=p.videoId AND BINARY v.id=BINARY p.videoId "
+            "JOIN revision_artifact_status a ON a.revisionId=r.revisionId AND a.artifact='download' "
+            "JOIN source_object s ON s.videoId=p.videoId AND BINARY s.videoId=BINARY p.videoId "
+            "WHERE p.videoId=%s AND BINARY p.videoId=BINARY %s AND BINARY r.revisionId=BINARY p.currentRevisionId "
+            "AND p.currentGeneration=r.generation AND r.state='CURRENT' AND a.state='READY' "
+            "AND s.relocationState='PURGED' AND @@global.read_only=0 AND @@global.super_read_only=0 "
+            "AND NOT EXISTS (SELECT 1 FROM source_relocation l WHERE l.videoId=p.videoId "
+            "AND BINARY l.state NOT IN ('PURGED','ABORTED'))"
+        )
+        args = (video_id, video_id)
+        if duplicate_key is not None:
+            query += (
+                " AND EXISTS (SELECT 1 FROM source_relocation l WHERE l.videoId=p.videoId "
+                "AND BINARY l.oldKey=BINARY %s AND BINARY l.newKey=BINARY s.liveKey "
+                "AND BINARY l.sha256=BINARY s.sha256 AND BINARY l.state='PURGED') "
+                "AND NOT EXISTS (SELECT 1 FROM edit_revision e WHERE e.videoId=p.videoId "
+                "AND (BINARY e.sourceId=BINARY %s OR BINARY JSON_UNQUOTE(JSON_EXTRACT("
+                "IF(JSON_VALID(e.sourceId), e.sourceId, '{}'), '$.key'))=BINARY %s))"
+            )
+            args += (duplicate_key, duplicate_key, duplicate_key)
+        return query, args
+
+    @staticmethod
+    def _eviction_matches(row: dict | None, facts: dict) -> bool:
+        hls_keys = ("revisionId", "generation", "publicationEpoch", "policyEpoch", "ownerId", "sourceId",
+                    "identity", "databaseId")
+        return bool(row and {key: row[key] for key in hls_keys} == facts["currentHls"]
+                    and row["liveKey"] == facts["liveKey"] and row["sha256"] == facts["mezz"]["sha256"]
+                    and row["a1Digest"] == facts["mezz"]["a1Digest"]
+                    and json.loads(row["durableMezz"] or "null") == facts["mezz"])
 
     def video(self, video_id: str) -> VideoRow | None:
         snap = self.authorize(video_id, "")

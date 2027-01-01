@@ -861,6 +861,15 @@ def foreign_encode_active(video_id: str, own: EncodeSlot) -> bool:
         )
 
 
+def source_encode_active(video_id: str) -> bool:
+    if not _ENCODE_LOCK.acquire(blocking=False):
+        return True
+    try:
+        return any(slot.video_id == video_id and not slot.finished for slot in _ACTIVE_ENCODES.values())
+    finally:
+        _ENCODE_LOCK.release()
+
+
 def bind_encode_slot(slot: EncodeSlot | None) -> None:
     _ENCODE_TLS.slot = slot
 
@@ -1036,6 +1045,42 @@ _MEZZ_INDEX_LOCK = threading.Lock()
 def clear_mezz_index_cache() -> None:
     with _MEZZ_INDEX_LOCK:
         _MEZZ_INDEX.clear()
+
+
+def drop_source_cache(root: Path):
+    key = str((root / "mezz.mp4").resolve())
+    if not _WARM_LOCK.acquire(blocking=False):
+        return False, None
+    try:
+        if not _DECODER_GUARD.acquire(blocking=False):
+            return False, None
+        try:
+            found = _DECODERS.get(key)
+            if found is not None:
+                container, _, lock = found
+                if not lock.acquire(blocking=False):
+                    return False, None
+                try:
+                    _DECODERS.pop(key)
+                    _DECODER_USED.pop(key, None)
+                    return True, container
+                finally:
+                    lock.release()
+            _WARM.pop(root.name, None)
+        finally:
+            _DECODER_GUARD.release()
+    finally:
+        _WARM_LOCK.release()
+    if not _MEZZ_INDEX_LOCK.acquire(blocking=False):
+        return False, None
+    try:
+        for cached in list(_MEZZ_INDEX):
+            if cached.startswith(f"{key}:"):
+                _MEZZ_INDEX.pop(cached, None)
+    finally:
+        _MEZZ_INDEX_LOCK.release()
+    lib_audio.drop_source_cache(root)
+    return True, None
 
 
 def cached_mezz_index(mezz: Path) -> tuple:

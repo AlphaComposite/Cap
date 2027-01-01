@@ -287,7 +287,11 @@ export function redactGrantBearer(value: string): string {
 
 export type InternalServiceClaims = {
 	v: 1;
-	aud: "origin-service" | "web-object-url" | "web-revision-artifact";
+	aud:
+		| "origin-service"
+		| "web-object-url"
+		| "web-revision-artifact"
+		| "web-source-cache";
 	iat: number;
 	exp: number;
 	nonce: string;
