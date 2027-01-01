@@ -665,7 +665,6 @@ class OriginApp:
                     return unavailable
                 directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
-                    self.source_cache.touch_source(root)
                     identities = {}
                     for filename in SOURCE_MEZZ_FILES:
                         fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -683,6 +682,7 @@ class OriginApp:
                     os.close(directory)
             finally:
                 lock.release()
+            self.source_cache.touch_source(root)
             mezz = root / "mezz.mp4"
             bind_bytes = streams["mezz.source-bind.json"].read(4097)
             if len(bind_bytes) > 4096:
@@ -736,12 +736,11 @@ class OriginApp:
         with self.source_cache.use(video_id, cache_id, key=key, sha=expected) as root:
             if (root / RESTORED).is_file():
                 return self._peaks_locked(video_id, cache_id, key, expected, source_duration, root / "original.mp4")
-            with self._source_prepare_lock(cache_id):
-                try:
+            try:
+                with self._source_prepare_lock(cache_id):
                     return self._peaks_locked(video_id, cache_id, key, expected, source_duration)
-                finally:
-                    if root.is_dir():
-                        self.source_cache.touch_source(root)
+            finally:
+                self.source_cache.touch_source(root)
 
     def _peaks_locked(
         self,
@@ -819,22 +818,21 @@ class OriginApp:
         with self.source_cache.use(video_id, cache_id, key=key) as root:
             if (root / RESTORED).is_file():
                 return self._prepare_restored_source(video_id, cache_id, source_id, key, root)
-            with self._source_prepare_lock(cache_id):
-                if not self._admit_prepare_key(video_id, key):
-                    return self._json(409, {"error": "source_key_mismatch"})
-                scope = nullcontext()
-                if key.endswith("/result.mp4") and isinstance(self.objects, PresignedObjectStore):
-                    scope = self.objects.prepare_original(
-                        video_id, key, lambda: self._admit_prepare_key(video_id, key)
-                    )
-                try:
+            try:
+                with self._source_prepare_lock(cache_id):
+                    if not self._admit_prepare_key(video_id, key):
+                        return self._json(409, {"error": "source_key_mismatch"})
+                    scope = nullcontext()
+                    if key.endswith("/result.mp4") and isinstance(self.objects, PresignedObjectStore):
+                        scope = self.objects.prepare_original(
+                            video_id, key, lambda: self._admit_prepare_key(video_id, key)
+                        )
                     with scope:
                         return self._prepare_source_locked(video_id, cache_id, source_id, key)
-                except StorageError:
-                    return self._json(409, {"error": "source_key_mismatch"})
-                finally:
-                    if root.is_dir():
-                        self.source_cache.touch_source(root)
+            except StorageError:
+                return self._json(409, {"error": "source_key_mismatch"})
+            finally:
+                self.source_cache.touch_source(root)
 
     def _admit_prepare_key(self, video_id: str, key: str, *, original_prepare: bool = True) -> bool:
         if key.lower().endswith("result.mp4"):

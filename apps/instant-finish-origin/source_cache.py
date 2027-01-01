@@ -37,7 +37,8 @@ RESTORE_SECONDS = 20 * 60
 SWEEP_SECONDS = 5 * 60
 HEX = re.compile(r"[a-f0-9]{64}")
 CACHE_ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
-TRASH_PREFIX = "evict-v2-"
+PENDING_PREFIX = "pending-evict-"
+TRASH_PREFIX = "evict-v3-"
 FINGERPRINT = "original.fingerprint.json"
 
 
@@ -174,6 +175,7 @@ class SourceCache:
         self.holders = weakref.WeakValueDictionary()
         self.restore_slot = threading.Lock()
         self.dirty: set[Path] = set()
+        self.touching: set[Path] = set()
         self.cursor = None
 
     def root(self, cache_id: str) -> Path:
@@ -187,9 +189,20 @@ class SourceCache:
     def _use_lock(self, cache_id: str):
         return self.app._source_prepare_lock(f"use:{cache_id}")
 
-    def touch_source(self, root: Path) -> None:
-        with self._use_lock(root.name):
+    def touch_source(self, root: Path, *, only_missing: bool = False) -> None:
+        self._touch(root, self._use_lock(root.name), only_missing=only_missing)
+
+    def _touch(self, root: Path, lock, *, only_missing: bool = False) -> None:
+        with lock:
+            if (root in self.touching or not root.is_dir()
+                    or (only_missing and (root / LAST_USE).exists())):
+                return
+            self.touching.add(root)
+        try:
             self.touch(root)
+        finally:
+            with lock:
+                self.touching.remove(root)
 
     def touch(self, root: Path) -> None:
         path = root / LAST_USE
@@ -224,12 +237,13 @@ class SourceCache:
         lock = self._use_lock(cache_id)
         root = self.root(cache_id)
         with lock:
-            restore = not root.exists() and self.marker(cache_id).exists()
-            if root.is_dir():
-                self.touch(root)
+            resident = root.is_dir()
+            restore = not resident and self.marker(cache_id).exists()
             self.active[cache_id] += 1
         try:
-            if restore:
+            if resident:
+                self.touch_source(root)
+            elif restore:
                 self.restore(video_id, cache_id, key=key, sha=sha)
             yield root
         finally:
@@ -241,8 +255,7 @@ class SourceCache:
     def use_namespace(self, a1: str) -> None:
         if not HEX.fullmatch(a1):
             return
-        with self.app._source_prepare_lock(f"a1:{a1}"):
-            self.touch(self.app.cache / "ns" / a1)
+        self._touch(self.app.cache / "ns" / a1, self.app._source_prepare_lock(f"a1:{a1}"))
 
     def _web(self, params: dict):
         endpoint = os.environ.get("ORIGIN_OBJECT_URL_ENDPOINT", "").rstrip("/")
@@ -306,8 +319,8 @@ class SourceCache:
                 if root.is_dir():
                     return
                 marker = self.marker(cache_id)
-                receipt = _json(marker)
                 marker_identity = _identity(marker.stat())
+            receipt = _json(marker)
             self._check_restore_source(video_id, receipt, key, sha)
             work = self.app.cache / "source-cache-work"
             work.mkdir(mode=0o700, exist_ok=True)
@@ -334,10 +347,12 @@ class SourceCache:
             _sync(temp)
             self._check_restore_source(video_id, receipt, key, sha)
             with lock:
-                if root.exists() or _identity(marker.stat()) != marker_identity:
+                if _identity(marker.stat()) != marker_identity:
                     raise ValueError("source cache changed during restore")
+                if root.is_dir():
+                    return
                 temp.rename(root)
-                _sync(root.parent)
+            _sync(root.parent)
         except Exception as exc:
             print(f"source-cache restore-failed video={video_id} reason={type(exc).__name__}", file=sys.stderr, flush=True)
             raise SourceRestoreUnavailable("source cache restore unavailable or failed integrity verification") from exc
@@ -476,28 +491,28 @@ class SourceCache:
         try:
             if self.active.get(cache_id) or lib_origin.source_encode_active(video_id):
                 return "in-flight", 0
-            if not root.is_dir():
-                return "absent", 0
-            if not (root / LAST_USE).exists():
-                self.touch_source(root)
-            if not self.old(root):
-                return "last-use", 0
-            if not facts.get("currentHls"):
-                return "no-verified-hls", 0
-            mezz = facts.get("mezz")
-            if not mezz or mezz.get("validation") != "verified":
-                return "no-mezz-receipt", 0
-            a1 = mezz["a1Digest"]
-            sha = mezz["sha256"]
-            if (not HEX.fullmatch(a1) or not HEX.fullmatch(sha) or set(mezz["files"]) != set(MEZZ_FILES)
-                    or not all(_pin(pin) for pin in mezz["files"].values()) or mezz["files"]["mezz.mp4"]["sha256"] != a1):
-                return "receipt-mismatch", 0
-            original = facts.get("original")
-            if not original or not _pin(original) or original["sha256"] != sha:
-                return "no-pinned-original-or-relocating", 0
-            before = _snapshot(root)
         finally:
             lock.release()
+
+        if not root.is_dir():
+            return "absent", 0
+        self.touch_source(root, only_missing=True)
+        before = _snapshot(root)
+        if not self.old(root):
+            return "last-use", 0
+        if not facts.get("currentHls"):
+            return "no-verified-hls", 0
+        mezz = facts.get("mezz")
+        if not mezz or mezz.get("validation") != "verified":
+            return "no-mezz-receipt", 0
+        a1 = mezz["a1Digest"]
+        sha = mezz["sha256"]
+        if (not HEX.fullmatch(a1) or not HEX.fullmatch(sha) or set(mezz["files"]) != set(MEZZ_FILES)
+                or not all(_pin(pin) for pin in mezz["files"].values()) or mezz["files"]["mezz.mp4"]["sha256"] != a1):
+            return "receipt-mismatch", 0
+        original = facts.get("original")
+        if not original or not _pin(original) or original["sha256"] != sha:
+            return "no-pinned-original-or-relocating", 0
 
         live_key = facts["liveKey"]
         live_id = hashlib.sha256(live_key.encode()).hexdigest()[:32]
@@ -548,60 +563,98 @@ class SourceCache:
         if receipt["audioIndex"] is None:
             return "audio-index-not-reproducible", 0
         self.fetch(video_id, receipt, "original.mp4", None, deadline)
-        if self.facts(video_id) != facts or time.monotonic() >= deadline:
+
+        def eligible():
+            return (self.facts(video_id) == facts
+                    and self.app.store.eviction_eligible(video_id, facts, duplicate_key)
+                    and time.monotonic() < deadline)
+
+        if not eligible():
             return "eligibility-changed", 0
 
         nsroot = self.app.cache / "ns" / a1
+        nsuse = nsroot / LAST_USE
         nslock = self.app._source_prepare_lock(f"a1:{a1}")
         use_lock = self._use_lock(cache_id)
+        ns_identity = None
+        if exports:
+            self._touch(nsroot, nslock, only_missing=True)
+            ns_identity = _identity(nsuse.lstat())
+            if not self.old(nsroot):
+                return "download-last-use", 0
+        freed = sum(identity[3] for path, identity in (before | exports).items() if path != root)
         trash = None
-        if not lock.acquire(blocking=False):
-            return "in-flight", 0
+        if not report:
+            _record(self.marker(cache_id), receipt, durable=True)
+            trash = Path(tempfile.mkdtemp(prefix=PENDING_PREFIX, dir=work))
+        moved = {}
+        confirmed = False
         try:
-            if self.active.get(cache_id) or lib_origin.source_encode_active(video_id):
-                return "in-flight", 0
-            if not self.old(root) or before != _snapshot(root):
-                return "source-changed", 0
-            with self.app.store.eviction_fence(video_id, facts, duplicate_key) as eligible, ExitStack() as locks:
-                if not eligible or time.monotonic() >= deadline:
-                    return "eligibility-changed", 0
-                if not nslock.acquire(blocking=False):
-                    return "namespace-busy", 0
-                locks.callback(nslock.release)
-                if not use_lock.acquire(blocking=False):
-                    return "in-flight", 0
-                locks.callback(use_lock.release)
-                if self.active.get(cache_id) or lib_origin.source_encode_active(video_id):
-                    return "in-flight", 0
-                if not self.old(root) or before != _snapshot(root):
-                    return "source-changed", 0
-                if exports != self._exports(a1, receipt["pcm"]["source_sha256"]):
-                    return "download-changed", 0
-                if exports and not (nsroot / LAST_USE).exists():
-                    self.touch(nsroot)
-                if exports and not self.old(nsroot):
-                    return "download-last-use", 0
-                if not self._drop_holders(root, a1, bool(exports)):
-                    return "in-memory", 0
-                if not lib_origin.drop_source_cache(root):
-                    return "in-memory", 0
-                if _open_or_mapped(before | exports):
-                    return "open-mapped-or-locked", 0
-                freed = sum(identity[3] for path, identity in (before | exports).items() if path != root)
-                if report:
-                    return "would-evict", freed
-                _record(self.marker(cache_id), receipt, durable=True)
-                trash = Path(tempfile.mkdtemp(prefix=TRASH_PREFIX, dir=work))
-                root.rename(trash / "source")
-                _sync(root.parent)
-                _sync(trash)
-                for index, path in enumerate(exports):
-                    path.rename(trash / str(index))
-                return "evicted", freed
+            for _ in range(2):
+                with ExitStack() as locks:
+                    for local_lock, busy in ((lock, "in-flight"), (nslock, "namespace-busy"), (use_lock, "in-flight")):
+                        if not local_lock.acquire(blocking=False):
+                            return busy, 0
+                        locks.callback(local_lock.release)
+                    if self.active.get(cache_id) or root in self.touching or lib_origin.source_encode_active(video_id):
+                        return "in-flight", 0
+                    if root / LAST_USE in self.dirty or before != _snapshot(root):
+                        return "source-changed", 0
+                    if exports != self._exports(a1, receipt["pcm"]["source_sha256"]):
+                        return "download-changed", 0
+                    if exports and (nsroot in self.touching or nsuse in self.dirty
+                                    or ns_identity != _identity(nsuse.lstat())):
+                        return "download-last-use", 0
+                    if not self._drop_holders(root, a1, bool(exports)):
+                        return "in-memory", 0
+                    dropped, decoder = lib_origin.drop_source_cache(root)
+                    if not dropped:
+                        return "in-memory", 0
+                    if decoder is None:
+                        if _open_or_mapped(before | exports):
+                            return "open-mapped-or-locked", 0
+                        if time.monotonic() >= deadline:
+                            return "eligibility-changed", 0
+                        if trash is None:
+                            return "would-evict", freed
+                        moved[root] = root.rename(trash / "source")
+                        for index, path in enumerate(exports):
+                            moved[path] = path.rename(trash / str(index))
+                        break
+                decoder.close()
+            else:
+                return "in-memory", 0
+            parents = {path.parent for path in moved}
+            for directory in parents | {trash, work}:
+                _sync(directory)
+            try:
+                confirmed = eligible()
+            except Exception:
+                return "eligibility-unavailable", 0
+            if not confirmed:
+                return "eligibility-changed", 0
         finally:
-            lock.release()
-            if trash is not None:
-                shutil.rmtree(trash)
+            if trash is not None and not confirmed:
+                if moved:
+                    with lock, nslock, use_lock:
+                        if not os.path.lexists(root):
+                            moved[root].rename(root)
+                            del moved[root]
+                        if (moved and root not in moved and nsroot not in self.touching and nsuse not in self.dirty
+                                and nsuse.exists() and ns_identity == _identity(nsuse.lstat())
+                                and all(not os.path.lexists(path) for path in moved)):
+                            for path, saved in list(moved.items()):
+                                saved.rename(path)
+                                del moved[path]
+                    for directory in {root.parent, trash, work, *(path.parent for path in exports)}:
+                        _sync(directory)
+                if not moved:
+                    trash.rmdir()
+        committed = trash.with_name(TRASH_PREFIX + trash.name.removeprefix(PENDING_PREFIX))
+        trash.rename(committed)
+        _sync(work)
+        shutil.rmtree(committed)
+        return "evicted", freed
 
     def sweep(self) -> None:
         work = self.app.cache / "source-cache-work"

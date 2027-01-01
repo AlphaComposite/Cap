@@ -1047,23 +1047,23 @@ def clear_mezz_index_cache() -> None:
         _MEZZ_INDEX.clear()
 
 
-def drop_source_cache(root: Path) -> bool:
+def drop_source_cache(root: Path):
+    key = str((root / "mezz.mp4").resolve())
     if not _WARM_LOCK.acquire(blocking=False):
-        return False
+        return False, None
     try:
         if not _DECODER_GUARD.acquire(blocking=False):
-            return False
+            return False, None
         try:
-            key = str((root / "mezz.mp4").resolve())
             found = _DECODERS.get(key)
             if found is not None:
                 container, _, lock = found
                 if not lock.acquire(blocking=False):
-                    return False
+                    return False, None
                 try:
-                    container.close()
-                    _DECODERS.pop(key, None)
+                    _DECODERS.pop(key)
                     _DECODER_USED.pop(key, None)
+                    return True, container
                 finally:
                     lock.release()
             _WARM.pop(root.name, None)
@@ -1072,7 +1072,7 @@ def drop_source_cache(root: Path) -> bool:
     finally:
         _WARM_LOCK.release()
     if not _MEZZ_INDEX_LOCK.acquire(blocking=False):
-        return False
+        return False, None
     try:
         for cached in list(_MEZZ_INDEX):
             if cached.startswith(f"{key}:"):
@@ -1080,7 +1080,7 @@ def drop_source_cache(root: Path) -> bool:
     finally:
         _MEZZ_INDEX_LOCK.release()
     lib_audio.drop_source_cache(root)
-    return True
+    return True, None
 
 
 def cached_mezz_index(mezz: Path) -> tuple:

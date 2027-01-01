@@ -1,6 +1,7 @@
 import copy
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import mmap
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +24,7 @@ import lib_audio
 import lib_origin
 import server
 import service_auth
+import source_cache
 from publication import MemoryPublication, MySQLPublication, PublicationRow, RevisionRow, SourceRow
 from storage import LocalObjectStore
 
@@ -88,9 +91,12 @@ class SourceCacheTests(unittest.TestCase):
         web = patch.object(cache, "_web", side_effect=self.web)
         self.addCleanup(web.stop)
         web.start()
-        fence = patch.object(self.app.store, "eviction_fence", self.eviction_fence, create=True)
-        self.addCleanup(fence.stop)
-        fence.start()
+        if hasattr(self.app.store, "eviction_eligible"):
+            proof = patch.object(self.app.store, "eviction_eligible", self.eviction_eligible)
+        else:
+            proof = patch.object(self.app.store, "eviction_fence", self.eviction_fence, create=True)
+        self.addCleanup(proof.stop)
+        proof.start()
         mode = patch.dict(os.environ, {"ORIGIN_SOURCE_CACHE_EVICTION": "delete"})
         self.addCleanup(mode.stop)
         mode.start()
@@ -99,11 +105,22 @@ class SourceCacheTests(unittest.TestCase):
 
     @contextmanager
     def eviction_fence(self, video_id, expected, duplicate_key):
+        yield self.eviction_eligible(video_id, expected, duplicate_key)
+
+    def eviction_eligible(self, video_id, expected, duplicate_key):
         publication = self.app.store.publication(video_id)
-        cache_id = CACHE_ID if duplicate_key is None else hashlib.sha256(duplicate_key.encode()).hexdigest()[:32]
-        self.assertTrue(self.app._source_prepare_lock(cache_id).locked())
-        yield (expected == self.facts and
-               (publication is None or publication.current_revision_id == expected["currentHls"]["revisionId"]))
+        return (expected == self.facts and
+                (publication is None or publication.current_revision_id == expected["currentHls"]["revisionId"]))
+
+    def mysql_proof(self, pool):
+        store = MySQLPublication("mysql://unused", pool)
+        method = "eviction_eligible" if hasattr(store, "eviction_eligible") else "eviction_fence"
+        return patch.object(self.app.store, method, getattr(store, method))
+
+    def mysql_row(self):
+        current = self.facts["currentHls"]
+        return (None if current is None else {**current, "liveKey": KEY, "sha256": self.sha,
+                                              "a1Digest": self.a1, "durableMezz": json.dumps(self.facts["mezz"])})
 
     def web(self, params):
         name = params["name"]
@@ -282,6 +299,7 @@ class SourceCacheTests(unittest.TestCase):
     def test_rename_precedes_unlocked_delete_and_editor_restores_during_delete(self):
         self.setup_cache()
         disk_delete = shutil.rmtree
+        disk_sync = source_cache._sync
         delete_seen = []
         original = self.directory / "original.mp4"
         audio_index = lib_audio.index_path(original).read_bytes()
@@ -300,7 +318,15 @@ class SourceCacheTests(unittest.TestCase):
                 delete_seen.append(self.prepare()[0])
             return disk_delete(path, *args, **kwargs)
 
-        with patch("source_cache.shutil.rmtree", side_effect=observe):
+        def unlocked_sync(path):
+            for key in (CACHE_ID, f"use:{CACHE_ID}", f"a1:{self.a1}"):
+                self.assertFalse(self.app._source_prepare_lock(key).locked(), path)
+            disk_sync(path)
+
+        with (
+            patch("source_cache.shutil.rmtree", side_effect=observe),
+            patch("source_cache._sync", side_effect=unlocked_sync),
+        ):
             self.assertEqual(self.evict(), "evicted")
         self.assertEqual(delete_seen, [200])
         for name, data in self.files.items():
@@ -405,9 +431,7 @@ class SourceCacheTests(unittest.TestCase):
         self.assertTrue(self.directory.is_dir())
 
     def test_keeps_source_when_publication_changes_at_final_local_snapshot(self):
-        import source_cache
-
-        self.setup_cache()
+        cache = self.setup_cache()
         pub = PublicationRow(VIDEO, REVISION, 1, 1, 1, 1)
         self.app.store.put_publication(pub)
         original_facts = copy.deepcopy(self.facts)
@@ -415,17 +439,7 @@ class SourceCacheTests(unittest.TestCase):
         pool = MagicMock()
         connection = pool.acquire.return_value
         cursor = connection.cursor.return_value.__enter__.return_value
-        store = MySQLPublication("mysql://unused", pool)
-
-        def locked_row():
-            self.assertTrue(self.app._source_prepare_lock(CACHE_ID).locked())
-            connection.begin.assert_called_once()
-            self.assertIn("FOR SHARE NOWAIT", cursor.execute.call_args.args[0])
-            current = self.facts["currentHls"]
-            return (None if current is None else {**current, "liveKey": KEY, "sha256": self.sha,
-                                                  "a1Digest": self.a1, "durableMezz": json.dumps(self.facts["mezz"])})
-
-        cursor.fetchone.side_effect = locked_row
+        cursor.fetchone.side_effect = self.mysql_row
         for change in (None, "identity", "databaseId"):
             observations = 0
 
@@ -442,14 +456,188 @@ class SourceCacheTests(unittest.TestCase):
                 return result
 
             pool.reset_mock()
-            with patch("source_cache._snapshot", side_effect=snapshot_then_change), patch.object(
-                self.app.store, "eviction_fence", getattr(store, "eviction_fence", self.eviction_fence),
+            with (
+                patch("source_cache._snapshot", side_effect=snapshot_then_change),
+                patch.object(cache, "facts", return_value=original_facts),
+                self.mysql_proof(pool),
             ):
                 self.assertEqual(self.app.source_cache.evict(VIDEO, CACHE_ID, original_facts)[0], "eligibility-changed")
-            connection.rollback.assert_called_once()
+            self.assertEqual(cursor.fetchone.call_count, 2)
+            connection.begin.assert_not_called()
+            connection.rollback.assert_not_called()
             self.assertTrue(self.directory.is_dir())
             self.app.store.put_publication(pub)
             self.facts = copy.deepcopy(original_facts)
+
+    def requests_during_eviction(self, entered, resume, method, path, payload=None):
+        self.app.max_inflight = 8
+        httpd = server.serve(self.app, "127.0.0.1", 0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        def request(method, path, payload=None):
+            body = json.dumps(payload).encode() if payload is not None else b""
+            token = service_auth.sign_request(SERVICE, method, path, body, now=NOW)
+            connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=12)
+            try:
+                connection.request(method, path, body, {server.SERVICE_HEADER: token})
+                response = connection.getresponse()
+                return response.status, response.read()
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=9) as threads:
+            sweep = threads.submit(self.evict)
+            try:
+                self.assertTrue(entered.wait(10))
+                requests = [threads.submit(request, method, path, payload) for _ in range(8)]
+                _, pending = wait(requests, timeout=4)
+                health = request("GET", "/health")
+            finally:
+                resume.set()
+            return len(pending), health, [job.result() for job in requests], sweep.result()
+
+    def test_prepare_and_health_complete_during_eviction_pool_stall(self):
+        self.setup_cache()
+        entered, resume = threading.Event(), threading.Event()
+        pool = MagicMock()
+
+        def stalled():
+            entered.set()
+            self.assertTrue(resume.wait(12))
+            return pool.acquire.return_value
+
+        pool.acquire.side_effect = stalled
+        pool.acquire.return_value.cursor.return_value.__enter__.return_value.fetchone.return_value = None
+        with patch.dict(os.environ, {"ORIGIN_SOURCE_CACHE_EVICTION": "report"}), self.mysql_proof(pool):
+            pending, health, requests, decision = self.requests_during_eviction(
+                entered, resume, "POST", f"/internal/sources/{VIDEO}/prepare",
+                {"sourceId": CACHE_ID, "sourceKey": KEY},
+            )
+        self.assertEqual((pending, health[0]), (0, 200), health[1])
+        self.assertEqual([status for status, _ in requests], [200] * 8)
+        self.assertIn(decision, {"eligibility-changed", "source-changed"})
+        self.assertTrue(self.directory.is_dir())
+
+    def test_warm_hls_and_health_complete_during_eviction_receipt_stall(self):
+        cache = self.setup_cache()
+        ranges = [{"start": 0, "end": 2}]
+        origin = self.app._origin_for(VIDEO, CACHE_ID, ranges)
+        expected = origin.ensure_init()
+        self.app.store.put_revision(RevisionRow(REVISION, VIDEO, "intent", CACHE_ID, 1, "CURRENT"))
+        self.app.store.put_publication(PublicationRow(VIDEO, REVISION, 1, 1, 1, 1))
+        self.app._persist_ranges(REVISION, ranges)
+        server._write_namespace(self.app.cache, REVISION, origin.rev)
+        del origin
+        self.age(self.directory)
+        entered, resume = threading.Event(), threading.Event()
+        record = source_cache._record
+
+        def paused(path, *args, **kwargs):
+            if path == cache.marker(CACHE_ID):
+                entered.set()
+                self.assertTrue(resume.wait(12))
+            return record(path, *args, **kwargs)
+
+        with patch("source_cache._record", side_effect=paused):
+            pending, health, requests, decision = self.requests_during_eviction(
+                entered, resume, "GET", f"/internal/revisions/{REVISION}/artifact/init.mp4",
+            )
+        self.assertEqual((pending, health[0]), (0, 200), health[1])
+        self.assertEqual(requests, [(200, expected)] * 8)
+        self.assertIn(decision, {"source-changed", "in-flight"})
+        self.assertTrue(self.directory.is_dir())
+
+    def test_keeps_same_directory_after_session_loss_and_publication_change(self):
+        cache = self.setup_cache()
+        original_facts = copy.deepcopy(self.facts)
+        inode = self.directory.stat().st_ino
+        pool = MagicMock()
+        first, fresh = MagicMock(), MagicMock()
+        pool.acquire.side_effect = [first, fresh]
+        first.cursor.return_value.__enter__.return_value.fetchone.side_effect = self.mysql_row
+        fresh.cursor.return_value.__enter__.return_value.fetchone.side_effect = self.mysql_row
+        record = source_cache._record
+
+        def publication_changes(path, *args, **kwargs):
+            record(path, *args, **kwargs)
+            if path == cache.marker(CACHE_ID):
+                first.rollback.side_effect = OSError("database session dropped")
+                self.facts["currentHls"] = None
+                self.app.store.put_publication(PublicationRow(VIDEO, "unverified", 2, 2, 1, 2))
+                self.assertEqual(self.directory.stat().st_ino, inode)
+
+        with (
+            self.mysql_proof(pool),
+            patch("source_cache._record", side_effect=publication_changes),
+            patch.object(cache, "facts", return_value=original_facts),
+        ):
+            try:
+                reason, _ = cache.evict(VIDEO, CACHE_ID, original_facts)
+            except OSError:
+                reason = "connection-lost"
+        self.assertTrue(self.directory.is_dir(), reason)
+        self.assertEqual(reason, "eligibility-changed")
+        self.assertEqual(self.directory.stat().st_ino, inode)
+        fresh.cursor.return_value.__enter__.return_value.fetchone.assert_called_once()
+        pool.release.assert_any_call(first)
+        self.assertEqual({name: (self.directory / name).read_bytes() for name in self.files}, self.files)
+
+    def test_post_rename_read_failure_restores_source_and_exports(self):
+        cache = self.setup_cache()
+        parts = (self.a1, self.sha, "a" * 64, "b" * 64)
+        download = self.app.cache.joinpath("ns", *parts, "download.mp4")
+        download.parent.mkdir(parents=True)
+        download.write_bytes(self.original)
+        bind = lib_origin.sidecar_path(download)
+        bind.write_text(json.dumps({"namespace": "/".join(parts), "size": len(self.original), "sha256": self.sha}))
+        self.facts["download"] = {**pin(self.original, "download.mp4"), "namespace": "/".join(parts)}
+        self.age(self.app.cache / "ns" / self.a1)
+        inode = self.directory.stat().st_ino
+        detached_exports = []
+
+        def check(_):
+            if self.directory.exists():
+                return self.facts
+            detached_exports.append((download.exists(), bind.exists()))
+            raise OSError("fresh eligibility read failed")
+
+        with patch.object(cache, "facts", side_effect=check):
+            self.assertEqual(self.evict(), "eligibility-unavailable")
+        self.assertEqual(detached_exports, [(False, False)])
+        self.assertEqual(self.directory.stat().st_ino, inode)
+        self.assertEqual(download.read_bytes(), self.original)
+        self.assertTrue(bind.is_file())
+        self.assertFalse(list((self.app.cache / "source-cache-work").iterdir()))
+
+    def test_signed_prepare_restores_during_post_rename_check(self):
+        cache = self.setup_cache()
+        entered, resume = threading.Event(), threading.Event()
+        inode = self.directory.stat().st_ino
+
+        def check(_):
+            if not self.directory.exists():
+                entered.set()
+                self.assertTrue(resume.wait(12))
+            return copy.deepcopy(self.facts)
+
+        with patch.object(cache, "facts", side_effect=check), ThreadPoolExecutor(max_workers=1) as threads:
+            sweep = threads.submit(cache.evict, VIDEO, CACHE_ID, copy.deepcopy(self.facts))
+            try:
+                self.assertTrue(entered.wait(10))
+                self.assertFalse(self.directory.exists())
+                with patch.object(cache, "fetch", wraps=cache.fetch) as fetch:
+                    self.assertEqual(self.prepare()[0], 200)
+                self.assertEqual([call.args[2] for call in fetch.call_args_list], ["original.mp4", *server.SOURCE_MEZZ_FILES])
+                self.assertNotEqual(self.directory.stat().st_ino, inode)
+                self.facts["currentHls"] = None
+            finally:
+                resume.set()
+            self.assertEqual(sweep.result(), ("eligibility-changed", 0))
+        cache.sweep()
+        self.assertEqual({name: (self.directory / name).read_bytes() for name in self.files}, self.files)
+        pending, = (self.app.cache / "source-cache-work").iterdir()
+        self.assertEqual((pending / "source").stat().st_ino, inode)
 
     def test_keeps_silent_container_that_restore_cannot_regenerate(self):
         cache = self.setup_cache()
