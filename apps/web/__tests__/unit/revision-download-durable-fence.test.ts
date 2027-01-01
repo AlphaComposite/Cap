@@ -395,6 +395,47 @@ describe("post-await durable job completion fencing", () => {
 			}
 		},
 	);
+	it("never overlaps publication reads when one is slower than the poll interval", async () => {
+		vi.useFakeTimers();
+		const { app, state, readPublication } = workerDb();
+		const paused = pauseTransfer("MP4");
+		const run = sweepRevisionDownloads(app, {
+			origin: {
+				prepareRevision: vi.fn(),
+				selectFrames: vi.fn(),
+				fetchArtifact: vi.fn(),
+				requestDownload: async () => ({ status: 200 }),
+			},
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			const before = readPublication.mock.calls.length;
+			const real = readPublication.getMockImplementation();
+			readPublication.mockImplementationOnce(
+				(...args: unknown[]) =>
+					new Promise((resolve) =>
+						setTimeout(
+							() => resolve((real as (...a: unknown[]) => unknown)(...args)),
+							3 * SUPERSEDED_CHECK_MS,
+						),
+					),
+			);
+			await vi.advanceTimersByTimeAsync(4 * SUPERSEDED_CHECK_MS);
+			expect(readPublication.mock.calls.length).toBe(before + 1);
+			await vi.advanceTimersByTimeAsync(SUPERSEDED_CHECK_MS);
+			expect(readPublication.mock.calls.length).toBe(before + 2);
+			expect(paused.signal?.aborted).toBe(false);
+
+			paused.release();
+			await run;
+			expect(state.receipt).toEqual(receipt);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			paused.release();
+			await run;
+			vi.useRealTimers();
+		}
+	});
 	it("keeps the current transfer running after a transient publication read error", async () => {
 		vi.useFakeTimers();
 		const { app, state, readPublication } = workerDb();

@@ -395,17 +395,26 @@ async function finishDownload(
 	const stillCurrent = () =>
 		publicationPointsAt(database, claimed.payload).catch(() => true);
 	const superseded = new AbortController();
-	const watcher = setInterval(() => {
-		void publicationPointsAt(database, claimed.payload)
-			.then((current) => {
-				if (!current) {
-					const error = new Error("Revision superseded");
-					error.name = "RevisionSuperseded";
-					superseded.abort(error);
-				}
-			})
-			.catch(() => {});
-	}, SUPERSEDED_CHECK_MS);
+	// One read at a time: the next poll is scheduled only after the previous read settles, and none after exit.
+	let watching = true;
+	let watcher: ReturnType<typeof setTimeout> | undefined;
+	const poll = () => {
+		watcher = setTimeout(() => {
+			void publicationPointsAt(database, claimed.payload)
+				.then((current) => {
+					if (!current) {
+						const error = new Error("Revision superseded");
+						error.name = "RevisionSuperseded";
+						superseded.abort(error);
+					}
+				})
+				.catch(() => {})
+				.finally(() => {
+					if (watching && !superseded.signal.aborted) poll();
+				});
+		}, SUPERSEDED_CHECK_MS);
+	};
+	poll();
 	try {
 		const [revision] = await database
 			.select({
@@ -503,7 +512,8 @@ async function finishDownload(
 		});
 		status = 500;
 	} finally {
-		clearInterval(watcher);
+		watching = false;
+		clearTimeout(watcher);
 	}
 	const finishedAt = now ?? new Date();
 	// Encode-busy is raised only by the origin's slot wait, never by a broken
