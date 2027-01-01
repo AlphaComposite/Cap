@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -15,7 +16,7 @@ import time
 import urllib.request
 import weakref
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import islice
 from pathlib import Path
 from urllib.parse import urlencode
@@ -36,6 +37,8 @@ RESTORE_SECONDS = 20 * 60
 SWEEP_SECONDS = 5 * 60
 HEX = re.compile(r"[a-f0-9]{64}")
 CACHE_ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
+TRASH_PREFIX = "evict-v2-"
+FINGERPRINT = "original.fingerprint.json"
 
 
 class SourceRestoreUnavailable(RuntimeError):
@@ -67,7 +70,10 @@ def _sync(path: Path) -> None:
 
 
 def _record(path: Path, value: dict, *, durable: bool = False) -> None:
-    atomic_write(path, json.dumps(value, separators=(",", ":")).encode(), sync=durable)
+    data = json.dumps(value, separators=(",", ":")).encode()
+    if len(data) > 65536:
+        raise ValueError("source cache record too large")
+    atomic_write(path, data, sync=durable)
     if durable:
         _sync(path.parent)
         _sync(path.parent.parent)
@@ -157,11 +163,14 @@ def _pcm_matches_mezz(root: Path, retained: dict, deadline: float) -> bool:
                 process.kill()
 
 
+def _audio_index_identity(record: dict) -> dict:
+    return {key: value for key, value in record.items() if key != "prepare_ms"}
+
+
 class SourceCache:
     def __init__(self, app) -> None:
         self.app = app
         self.active: Counter[str] = Counter()
-        self.active_lock = threading.Lock()
         self.holders = weakref.WeakValueDictionary()
         self.restore_slot = threading.Lock()
         self.dirty: set[Path] = set()
@@ -174,6 +183,13 @@ class SourceCache:
 
     def marker(self, cache_id: str) -> Path:
         return self.app.cache / "source-cache-receipts" / f"{cache_id}.json"
+
+    def _use_lock(self, cache_id: str):
+        return self.app._source_prepare_lock(f"use:{cache_id}")
+
+    def touch_source(self, root: Path) -> None:
+        with self._use_lock(root.name):
+            self.touch(root)
 
     def touch(self, root: Path) -> None:
         path = root / LAST_USE
@@ -204,26 +220,20 @@ class SourceCache:
                 and 0 < at < self.app.now() - HOT_SECONDS)
 
     @contextmanager
-    def use(self, video_id: str, cache_id: str, *, key=None, sha=None, wait=False):
-        lock = self.app._source_prepare_lock(cache_id)
+    def use(self, video_id: str, cache_id: str, *, key=None, sha=None):
+        lock = self._use_lock(cache_id)
         root = self.root(cache_id)
-        marker = self.marker(cache_id)
-        if not lock.acquire(blocking=wait):
-            raise SourceRestoreUnavailable("source cache busy")
-        try:
-            restore = not root.exists() and marker.exists()
+        with lock:
+            restore = not root.exists() and self.marker(cache_id).exists()
             if root.is_dir():
                 self.touch(root)
-            with self.active_lock:
-                self.active[cache_id] += 1
-        finally:
-            lock.release()
+            self.active[cache_id] += 1
         try:
             if restore:
                 self.restore(video_id, cache_id, key=key, sha=sha)
             yield root
         finally:
-            with self.active_lock:
+            with lock:
                 self.active[cache_id] -= 1
                 if not self.active[cache_id]:
                     del self.active[cache_id]
@@ -314,7 +324,9 @@ class SourceCache:
                 raise ValueError("restored source binding mismatch")
             lib_origin.load_keyframes(mezz, a1)
             lib_origin.source_end_ticks(*lib_origin.load_frames(mezz))
-            self._restore_audio(original, mezz, receipt["pcm"])
+            self._restore_audio(original, mezz, receipt["pcm"], receipt["audioIndex"])
+            if "fingerprint" in receipt:
+                _record(temp / FINGERPRINT, receipt["fingerprint"])
             _record(temp / RESTORED, {"liveKey": receipt["liveKey"], "sha256": expected["sha256"]})
             _record(temp / LAST_USE, {"at": self.app.now()})
             for path in temp.iterdir():
@@ -335,7 +347,7 @@ class SourceCache:
                 shutil.rmtree(temp, ignore_errors=True)
             self.restore_slot.release()
 
-    def _restore_audio(self, original: Path, mezz: Path, retained: dict) -> None:
+    def _restore_audio(self, original: Path, mezz: Path, retained: dict, audio_index: dict) -> None:
         audio = lib_audio.audio_source_for(original, mezz)
         if audio.name != retained["source"] or sha256_file(audio) != retained["source_sha256"]:
             raise ValueError("restored audio binding mismatch")
@@ -347,7 +359,10 @@ class SourceCache:
             lib_audio.presentation_pcm_path(decode).rename(lib_audio.presentation_pcm_path(audio))
             lib_audio.presentation_meta_path(decode).unlink()
         _record(lib_audio.presentation_meta_path(audio), retained)
-        lib_audio.build_audio_index(audio)
+        rebuilt_index = lib_audio.build_audio_index(audio)
+        if _audio_index_identity(rebuilt_index) != _audio_index_identity(audio_index):
+            raise ValueError("restored audio index mismatch")
+        _record(lib_audio.index_prep_path(audio), audio_index)
 
     def _read_pcm(self, root: Path, original_sha: str) -> dict:
         names = list(root.glob("*.ppcm.json"))
@@ -365,10 +380,31 @@ class SourceCache:
         _pcm_identity(retained)
         return retained
 
+    def _prove_audio_index(self, original: Path, sha: str, work: Path) -> dict | None:
+        prep = _json(lib_audio.index_prep_path(original))
+        timing = prep.get("prepare_ms")
+        if (type(timing) not in {int, float} or not math.isfinite(timing) or timing < 0
+                or prep.get("source_sha256") != sha
+                or prep.get("index_sha256") != sha256_file(lib_audio.index_path(original))):
+            return None
+        with tempfile.TemporaryDirectory(prefix="prove-", dir=work) as directory:
+            target = Path(directory) / original.name
+            target.symlink_to(original.resolve())
+            try:
+                rebuilt = lib_audio.build_audio_index(target)
+            finally:
+                lib_audio.drop_source_cache(target.parent)
+        return prep if _audio_index_identity(rebuilt) == _audio_index_identity(prep) else None
+
     def _exports(self, a1: str, audio_sha: str) -> dict:
-        parent = self.app.cache / "ns" / a1 / audio_sha
-        if not parent.is_dir():
-            return {}
+        parent = self.app.cache
+        for component in ("ns", a1, audio_sha):
+            parent /= component
+            try:
+                if not stat.S_ISDIR(parent.lstat().st_mode):
+                    raise ValueError("unexpected download namespace")
+            except FileNotFoundError:
+                return {}
         paths = {}
         count = 0
         with os.scandir(parent) as revisions:
@@ -376,15 +412,19 @@ class SourceCache:
                 count += 1
                 if count > 128:
                     raise ValueError("source cache namespace exceeds sweep budget")
-                if not HEX.fullmatch(revision.name) or not revision.is_dir(follow_symlinks=False):
+                if not HEX.fullmatch(revision.name):
                     continue
+                if not revision.is_dir(follow_symlinks=False):
+                    raise ValueError("unexpected download revision directory")
                 with os.scandir(revision.path) as encoders:
                     for encoder in encoders:
                         count += 1
                         if count > 128:
                             raise ValueError("source cache namespace exceeds sweep budget")
-                        if not HEX.fullmatch(encoder.name) or not encoder.is_dir(follow_symlinks=False):
+                        if not HEX.fullmatch(encoder.name):
                             continue
+                        if not encoder.is_dir(follow_symlinks=False):
+                            raise ValueError("unexpected download encoder directory")
                         for name in ("download.mp4", "download.mp4.bind.json"):
                             path = Path(encoder.path) / name
                             try:
@@ -395,6 +435,22 @@ class SourceCache:
                                 raise ValueError("unexpected download cache member")
                             paths[path] = _identity(info)
         return paths
+
+    def _proved_exports(self, exports: dict, pin: dict | None) -> bool:
+        if not exports:
+            return True
+        if not pin or not _pin(pin) or len(exports) != 2:
+            return False
+        parts = pin.get("namespace", "").split("/")
+        if len(parts) != 4 or not all(HEX.fullmatch(part) for part in parts):
+            return False
+        download = self.app.cache.joinpath("ns", *parts, "download.mp4")
+        bind = lib_origin.sidecar_path(download)
+        if download not in exports or bind not in exports:
+            return False
+        identity = {key: pin[key] for key in ("namespace", "size", "sha256")}
+        return (exports[download][3] == pin["size"] and _json(bind) == identity
+                and sha256_file(download) == pin["sha256"])
 
     def _drop_holders(self, root: Path, a1: str, exports: bool) -> bool:
         def uses_source(origin):
@@ -423,7 +479,7 @@ class SourceCache:
             if not root.is_dir():
                 return "absent", 0
             if not (root / LAST_USE).exists():
-                self.touch(root)
+                self.touch_source(root)
             if not self.old(root):
                 return "last-use", 0
             if not facts.get("currentHls"):
@@ -433,9 +489,7 @@ class SourceCache:
                 return "no-mezz-receipt", 0
             a1 = mezz["a1Digest"]
             sha = mezz["sha256"]
-            bind = load_source_bind(root / "mezz.mp4")
-            if (not HEX.fullmatch(a1) or not HEX.fullmatch(sha) or bind.get("mezz_sha256") != a1
-                    or bind.get("source_sha256") != sha or set(mezz["files"]) != set(MEZZ_FILES)
+            if (not HEX.fullmatch(a1) or not HEX.fullmatch(sha) or set(mezz["files"]) != set(MEZZ_FILES)
                     or not all(_pin(pin) for pin in mezz["files"].values()) or mezz["files"]["mezz.mp4"]["sha256"] != a1):
                 return "receipt-mismatch", 0
             original = facts.get("original")
@@ -445,30 +499,61 @@ class SourceCache:
         finally:
             lock.release()
 
-        nslock = self.app._source_prepare_lock(f"a1:{a1}")
         live_key = facts["liveKey"]
         live_id = hashlib.sha256(live_key.encode()).hexdigest()[:32]
-        duplicate = any(hashlib.sha256(key.encode()).hexdigest()[:32] == cache_id for key in facts.get("oldKeys", []))
-        if cache_id != live_id and not duplicate:
+        duplicate_key = next((key for key in facts.get("oldKeys", [])
+                              if hashlib.sha256(key.encode()).hexdigest()[:32] == cache_id), None)
+        if cache_id != live_id and duplicate_key is None:
             return "unrecognized-cache-id", 0
         receipt = {"videoId": video_id, "liveKey": live_key, "mezz": mezz, "original": original}
-        members = {"mezz.mp4": mezz["files"]["mezz.mp4"], "original.mp4": original}
-        if not duplicate:
-            members.update(mezz["files"])
-        for name, pin in members.items():
-            path = root / name
-            if before[path][3] != pin["size"] or sha256_file(path) != pin["sha256"]:
+        original_path = root / "original.mp4"
+        members = {**mezz["files"], original_path.name: original}
+        derived = {lib_audio.index_path(original_path), lib_audio.index_prep_path(original_path),
+                   lib_audio.presentation_pcm_path(original_path), lib_audio.presentation_meta_path(original_path)}
+        required = {root / name for name in members} | derived | {root, root / LAST_USE}
+        silent = root / f"silent-{sha[:32]}.m4a"
+        if silent in before:
+            return "silent-audio", 0
+        if before.keys() - (required | {root / RESTORED, root / FINGERPRINT}):
+            return "unknown-source-member", 0
+        if not required.issubset(before):
+            return "missing-source-member", 0
+        if set(_json(root / LAST_USE)) != {"at"}:
+            return "unknown-source-member", 0
+        if root / RESTORED in before and _json(root / RESTORED) != {"liveKey": live_key, "sha256": sha}:
+            return "receipt-mismatch", 0
+        if root / FINGERPRINT in before:
+            fingerprint = _json(root / FINGERPRINT)
+            if (fingerprint.keys() != {"etag", "version", "size"} or fingerprint["size"] != original["size"]
+                    or any(value is not None and not isinstance(value, str)
+                           for value in (fingerprint["etag"], fingerprint["version"]))):
                 return "receipt-mismatch", 0
+            receipt["fingerprint"] = fingerprint
+        for name, member in members.items():
+            path = root / name
+            if before[path][3] != member["size"] or sha256_file(path) != member["sha256"]:
+                return "receipt-mismatch", 0
+        bind = load_source_bind(root / "mezz.mp4")
+        if bind.get("mezz_sha256") != a1 or bind.get("source_sha256") != sha:
+            return "receipt-mismatch", 0
         receipt["pcm"] = self._read_pcm(root, sha)
+        exports = self._exports(a1, receipt["pcm"]["source_sha256"])
+        if exports and (duplicate_key is not None or not self._proved_exports(exports, facts.get("download"))):
+            return "download-unproven", 0
         if not _pcm_matches_mezz(root, receipt["pcm"], deadline):
             return "pcm-not-reproducible", 0
+        work = self.app.cache / "source-cache-work"
+        work.mkdir(mode=0o700, exist_ok=True)
+        receipt["audioIndex"] = self._prove_audio_index(original_path, sha, work)
+        if receipt["audioIndex"] is None:
+            return "audio-index-not-reproducible", 0
         self.fetch(video_id, receipt, "original.mp4", None, deadline)
         if self.facts(video_id) != facts or time.monotonic() >= deadline:
             return "eligibility-changed", 0
 
         nsroot = self.app.cache / "ns" / a1
-        work = self.app.cache / "source-cache-work"
-        work.mkdir(mode=0o700, exist_ok=True)
+        nslock = self.app._source_prepare_lock(f"a1:{a1}")
+        use_lock = self._use_lock(cache_id)
         trash = None
         if not lock.acquire(blocking=False):
             return "in-flight", 0
@@ -477,10 +562,21 @@ class SourceCache:
                 return "in-flight", 0
             if not self.old(root) or before != _snapshot(root):
                 return "source-changed", 0
-            if not nslock.acquire(blocking=False):
-                return "namespace-busy", 0
-            try:
-                exports = self._exports(a1, receipt["pcm"]["source_sha256"])
+            with self.app.store.eviction_fence(video_id, facts, duplicate_key) as eligible, ExitStack() as locks:
+                if not eligible or time.monotonic() >= deadline:
+                    return "eligibility-changed", 0
+                if not nslock.acquire(blocking=False):
+                    return "namespace-busy", 0
+                locks.callback(nslock.release)
+                if not use_lock.acquire(blocking=False):
+                    return "in-flight", 0
+                locks.callback(use_lock.release)
+                if self.active.get(cache_id) or lib_origin.source_encode_active(video_id):
+                    return "in-flight", 0
+                if not self.old(root) or before != _snapshot(root):
+                    return "source-changed", 0
+                if exports != self._exports(a1, receipt["pcm"]["source_sha256"]):
+                    return "download-changed", 0
                 if exports and not (nsroot / LAST_USE).exists():
                     self.touch(nsroot)
                 if exports and not self.old(nsroot):
@@ -495,15 +591,13 @@ class SourceCache:
                 if report:
                     return "would-evict", freed
                 _record(self.marker(cache_id), receipt, durable=True)
-                trash = Path(tempfile.mkdtemp(prefix="evict-", dir=work))
+                trash = Path(tempfile.mkdtemp(prefix=TRASH_PREFIX, dir=work))
                 root.rename(trash / "source")
                 _sync(root.parent)
                 _sync(trash)
                 for index, path in enumerate(exports):
                     path.rename(trash / str(index))
                 return "evicted", freed
-            finally:
-                nslock.release()
         finally:
             lock.release()
             if trash is not None:
@@ -514,7 +608,7 @@ class SourceCache:
         if os.environ.get("ORIGIN_SOURCE_CACHE_EVICTION") == "delete" and work.is_dir():
             with os.scandir(work) as entries:
                 for entry in islice(entries, 4):
-                    if entry.name.startswith("evict-") and entry.is_dir(follow_symlinks=False):
+                    if entry.name.startswith(TRASH_PREFIX) and entry.is_dir(follow_symlinks=False):
                         try:
                             shutil.rmtree(entry.path)
                         except OSError as exc:

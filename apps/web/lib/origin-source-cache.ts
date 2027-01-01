@@ -17,7 +17,12 @@ import {
 import { readCurrentDownload } from "@/lib/revision-media-grant";
 
 const SHA = /^[a-f0-9]{64}$/;
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const headers = { "Cache-Control": "private, no-store" };
+const currentOptions = {
+	requireValidReceipt: true,
+	includeMetadataIdentity: true,
+};
 
 export async function readOriginSourceCache(
 	params: URLSearchParams,
@@ -120,14 +125,14 @@ export async function readOriginSourceCache(
 		});
 	}
 
-	const current = await readCurrentDownload(videoId, database, {
-		requireValidReceipt: true,
-	});
+	const current = await readCurrentDownload(videoId, database, currentOptions);
 	const sourceId = current
 		? (JSON.parse(current.sourceId) as { sha256?: unknown } | null)
 		: null;
 	const currentHls =
-		current &&
+		current?.metadataIdentity &&
+		SHA.test(current.metadataIdentity) &&
+		UUID.test(current.databaseId ?? "") &&
 		sourceId?.sha256 === source.sha256 &&
 		current.receipt.namespace.split("/")[0] === source.a1Digest &&
 		verifiedHlsReceipt(current.receipt, current, current.snapshot)
@@ -136,6 +141,10 @@ export async function readOriginSourceCache(
 					generation: current.generation,
 					publicationEpoch: current.publicationEpoch,
 					policyEpoch: current.policyEpoch,
+					ownerId: current.ownerId,
+					sourceId: current.sourceId,
+					identity: current.metadataIdentity,
+					databaseId: current.databaseId,
 				}
 			: null;
 	const base = {
@@ -143,6 +152,7 @@ export async function readOriginSourceCache(
 		currentHls,
 		mezz,
 		original: null,
+		download: null,
 		oldKeys: [] as string[],
 	};
 	if (!current || !currentHls || !mezz || source.relocationState !== "PURGED")
@@ -214,15 +224,49 @@ export async function readOriginSourceCache(
 				throw new Error("SourceCacheMezzVersionUnavailable");
 		}),
 	);
-	const again = await readCurrentDownload(videoId, database, {
-		requireValidReceipt: true,
-	});
+	const {
+		bucket,
+		key,
+		versionId: downloadVersion,
+		size,
+		sha256: downloadSha,
+		namespace,
+	} = current.receipt;
+	let download = null;
+	if (key.endsWith(".mp4")) {
+		const head = await client
+			.send(
+				new HeadObjectCommand({
+					Bucket: bucket,
+					Key: key,
+					VersionId: downloadVersion,
+				}),
+				options,
+			)
+			.catch(() => undefined);
+		if (
+			head?.$metadata.httpStatusCode === 200 &&
+			head.VersionId === downloadVersion &&
+			head.ContentLength === size
+		)
+			download = {
+				versionId: downloadVersion,
+				size,
+				sha256: downloadSha,
+				namespace,
+			};
+	}
+	const again = await readCurrentDownload(videoId, database, currentOptions);
 	if (
 		!again ||
 		again.revisionId !== currentHls.revisionId ||
 		again.generation !== currentHls.generation ||
 		again.publicationEpoch !== currentHls.publicationEpoch ||
 		again.policyEpoch !== currentHls.policyEpoch ||
+		again.ownerId !== currentHls.ownerId ||
+		again.sourceId !== currentHls.sourceId ||
+		again.metadataIdentity !== currentHls.identity ||
+		again.databaseId !== currentHls.databaseId ||
 		again.receipt.namespace !== current.receipt.namespace ||
 		!verifiedHlsReceipt(again.receipt, again, again.snapshot)
 	)
@@ -236,6 +280,7 @@ export async function readOriginSourceCache(
 				size: ContentLength,
 				sha256: source.sha256,
 			},
+			download,
 			oldKeys: duplicate ? [duplicate.key] : [],
 		},
 		{ headers },

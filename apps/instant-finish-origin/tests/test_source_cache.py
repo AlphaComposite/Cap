@@ -11,8 +11,10 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -20,7 +22,7 @@ import lib_audio
 import lib_origin
 import server
 import service_auth
-from publication import MemoryPublication, PublicationRow, RevisionRow, SourceRow
+from publication import MemoryPublication, MySQLPublication, PublicationRow, RevisionRow, SourceRow
 from storage import LocalObjectStore
 
 VIDEO = "cachedvideo01"
@@ -70,7 +72,10 @@ class SourceCacheTests(unittest.TestCase):
         self.a1 = json.loads(body)["a1Digest"]
         self.files = {name: (self.directory / name).read_bytes() for name in ("original.mp4", *server.SOURCE_MEZZ_FILES)}
         self.pcm = lib_audio.presentation_pcm_path(self.directory / "original.mp4").read_bytes()
-        self.facts = {"liveKey": KEY, "currentHls": {"revisionId": REVISION}, "oldKeys": [],
+        self.facts = {"liveKey": KEY, "currentHls": {"revisionId": REVISION, "identity": "1" * 64,
+                      "databaseId": "12345678-1234-1234-1234-123456789012",
+                      "generation": 1, "publicationEpoch": 1, "policyEpoch": 1, "ownerId": "owner",
+                      "sourceId": json.dumps({"key": KEY, "sha256": self.sha})}, "oldKeys": [],
                       "mezz": {"validation": "verified", "sha256": self.sha, "a1Digest": self.a1,
                                "files": {name: pin(self.files[name], name) for name in server.SOURCE_MEZZ_FILES}},
                       "original": pin(self.original, "original.mp4")}
@@ -83,11 +88,22 @@ class SourceCacheTests(unittest.TestCase):
         web = patch.object(cache, "_web", side_effect=self.web)
         self.addCleanup(web.stop)
         web.start()
+        fence = patch.object(self.app.store, "eviction_fence", self.eviction_fence, create=True)
+        self.addCleanup(fence.stop)
+        fence.start()
         mode = patch.dict(os.environ, {"ORIGIN_SOURCE_CACHE_EVICTION": "delete"})
         self.addCleanup(mode.stop)
         mode.start()
         self.age(self.directory)
         return cache
+
+    @contextmanager
+    def eviction_fence(self, video_id, expected, duplicate_key):
+        publication = self.app.store.publication(video_id)
+        cache_id = CACHE_ID if duplicate_key is None else hashlib.sha256(duplicate_key.encode()).hexdigest()[:32]
+        self.assertTrue(self.app._source_prepare_lock(cache_id).locked())
+        yield (expected == self.facts and
+               (publication is None or publication.current_revision_id == expected["currentHls"]["revisionId"]))
 
     def web(self, params):
         name = params["name"]
@@ -192,18 +208,68 @@ class SourceCacheTests(unittest.TestCase):
         finally:
             slot.finish()
 
-    def test_keeps_shared_download_export_with_recent_namespace_use(self):
+    def test_keeps_download_export_without_its_own_receipt(self):
         self.setup_cache()
         namespace = self.app.cache / "ns" / self.a1
         download = namespace / self.sha / ("a" * 64) / ("b" * 64) / "download.mp4"
         download.parent.mkdir(parents=True)
-        download.write_bytes(b"complete mp4")
-        self.age(namespace, NOW)
-        self.assertEqual(self.evict(), "download-last-use")
-        self.assertTrue(download.is_file())
+        download.write_bytes(self.original)
+        bind = {"namespace": download.parent.relative_to(self.app.cache / "ns").as_posix(),
+                "size": len(self.original), "sha256": self.sha}
+        download.with_name("download.mp4.bind.json").write_text(json.dumps(bind))
         self.age(namespace)
-        self.assertEqual(self.evict(), "evicted")
-        self.assertFalse(download.exists())
+        for proof in (None, {**bind, "versionId": "pinned-other", "sha256": "0" * 64},
+                      {**bind, "versionId": "pinned-other", "namespace": bind["namespace"][:-1] + "c"}):
+            if proof is not None:
+                self.facts["download"] = proof
+            self.assertEqual(self.evict(), "download-unproven", proof)
+            self.assertEqual(download.read_bytes(), self.original)
+            self.assertTrue(self.directory.is_dir())
+
+    def test_keeps_whole_source_with_unknown_member(self):
+        self.setup_cache()
+        unknown = self.directory / "another-recording.mp4"
+        unknown.write_bytes(self.original)
+        self.assertEqual(self.evict(), "unknown-source-member")
+        self.assertEqual(unknown.read_bytes(), self.original)
+        self.assertTrue((self.directory / "mezz.mp4").is_file())
+
+    def test_sweep_keeps_trash_detached_without_member_proof(self):
+        cache = self.setup_cache()
+        self.age(self.directory, NOW)
+        trash = self.app.cache / "source-cache-work" / "evict-old-proof"
+        trash.mkdir(parents=True)
+        unproven = trash / "0"
+        unproven.write_bytes(self.original)
+        cache.sweep()
+        self.assertTrue(unproven.is_file())
+        self.assertEqual(unproven.read_bytes(), self.original)
+
+    def test_keeps_upload_twin_with_different_bundle_member(self):
+        cache = self.setup_cache()
+        old = f"owner/{VIDEO}/result.mp4"
+        self.facts["oldKeys"] = [old]
+        old_id = hashlib.sha256(old.encode()).hexdigest()[:32]
+        duplicate = self.directory.with_name(old_id)
+        shutil.copytree(self.directory, duplicate)
+        for name in ("mezz.prep.json", "mezz.frames.json", "mezz.keyframes.json", "mezz.source-bind.json"):
+            sidecar = duplicate / name
+            sidecar.write_bytes(self.files[name] + b"\n")
+            self.assertEqual(cache.evict(VIDEO, old_id, self.facts)[0], "receipt-mismatch", name)
+            self.assertEqual(sidecar.read_bytes(), self.files[name] + b"\n")
+            sidecar.write_bytes(self.files[name])
+
+    def test_keeps_unreproducible_packet_index(self):
+        self.setup_cache()
+        original = self.directory / "original.mp4"
+        index = lib_audio.index_path(original)
+        index.write_bytes(index.read_bytes() + b"unknown bytes")
+        prep = lib_audio.index_prep_path(original)
+        record = json.loads(prep.read_text())
+        record["index_sha256"] = hashlib.sha256(index.read_bytes()).hexdigest()
+        prep.write_text(json.dumps(record))
+        self.assertEqual(self.evict(), "audio-index-not-reproducible")
+        self.assertTrue(index.is_file())
 
     def test_report_only_does_not_detach_or_delete(self):
         cache = self.setup_cache()
@@ -217,9 +283,15 @@ class SourceCacheTests(unittest.TestCase):
         self.setup_cache()
         disk_delete = shutil.rmtree
         delete_seen = []
+        original = self.directory / "original.mp4"
+        audio_index = lib_audio.index_path(original).read_bytes()
+        records = {path: json.loads(path.read_text()) for path in (
+            lib_audio.index_prep_path(original), lib_audio.presentation_meta_path(original),
+            original.with_name("original.fingerprint.json"),
+        )}
 
         def observe(path, *args, **kwargs):
-            if path.name.startswith("evict-"):
+            if Path(path).name.startswith("evict-"):
                 self.assertTrue((path / "source" / "mezz.mp4").exists())
                 self.assertFalse(self.directory.exists())
                 lock = self.app._source_prepare_lock(CACHE_ID)
@@ -234,6 +306,9 @@ class SourceCacheTests(unittest.TestCase):
         for name, data in self.files.items():
             self.assertEqual((self.directory / name).read_bytes(), data, name)
         self.assertEqual(lib_audio.presentation_pcm_path(self.directory / "original.mp4").read_bytes(), self.pcm)
+        self.assertEqual(lib_audio.index_path(original).read_bytes(), audio_index)
+        for path, record in records.items():
+            self.assertEqual(json.loads(path.read_text()), record)
         self.assertFalse(list((self.app.cache / "source-cache-work").iterdir()))
 
     def test_restore_hash_mismatch_or_storage_failure_returns_503_and_cleans_temp(self):
@@ -261,6 +336,20 @@ class SourceCacheTests(unittest.TestCase):
         marker = cache.marker(CACHE_ID)
         data = json.loads(marker.read_text())
         data["pcm"]["pcm_sha256"] = "0" * 64
+        marker.write_text(json.dumps(data))
+        self.assertEqual(self.prepare()[0], 503)
+        self.assertFalse(self.directory.exists())
+
+    def test_missing_or_wrong_packet_index_digest_refuses_publication(self):
+        cache = self.setup_cache()
+        self.assertEqual(self.evict(), "evicted")
+        marker = cache.marker(CACHE_ID)
+        data = json.loads(marker.read_text())
+        audio_index = data.pop("audioIndex")
+        marker.write_text(json.dumps(data))
+        self.assertEqual(self.prepare()[0], 503)
+        self.assertFalse(self.directory.exists())
+        data["audioIndex"] = {**audio_index, "index_sha256": "0" * 64}
         marker.write_text(json.dumps(data))
         self.assertEqual(self.prepare()[0], 503)
         self.assertFalse(self.directory.exists())
@@ -315,6 +404,85 @@ class SourceCacheTests(unittest.TestCase):
             self.assertEqual(self.evict(), "eligibility-changed")
         self.assertTrue(self.directory.is_dir())
 
+    def test_keeps_source_when_publication_changes_at_final_local_snapshot(self):
+        import source_cache
+
+        self.setup_cache()
+        pub = PublicationRow(VIDEO, REVISION, 1, 1, 1, 1)
+        self.app.store.put_publication(pub)
+        original_facts = copy.deepcopy(self.facts)
+        snapshot = source_cache._snapshot
+        pool = MagicMock()
+        connection = pool.acquire.return_value
+        cursor = connection.cursor.return_value.__enter__.return_value
+        store = MySQLPublication("mysql://unused", pool)
+
+        def locked_row():
+            self.assertTrue(self.app._source_prepare_lock(CACHE_ID).locked())
+            connection.begin.assert_called_once()
+            self.assertIn("FOR SHARE NOWAIT", cursor.execute.call_args.args[0])
+            current = self.facts["currentHls"]
+            return (None if current is None else {**current, "liveKey": KEY, "sha256": self.sha,
+                                                  "a1Digest": self.a1, "durableMezz": json.dumps(self.facts["mezz"])})
+
+        cursor.fetchone.side_effect = locked_row
+        for change in (None, "identity", "databaseId"):
+            observations = 0
+
+            def snapshot_then_change(root):
+                nonlocal observations
+                result = snapshot(root)
+                observations += 1
+                if observations == 2:
+                    if change is None:
+                        self.app.store.put_publication(replace(pub, current_revision_id="unverified"))
+                        self.facts["currentHls"] = None
+                    else:
+                        self.facts["currentHls"][change] = "changed"
+                return result
+
+            pool.reset_mock()
+            with patch("source_cache._snapshot", side_effect=snapshot_then_change), patch.object(
+                self.app.store, "eviction_fence", getattr(store, "eviction_fence", self.eviction_fence),
+            ):
+                self.assertEqual(self.app.source_cache.evict(VIDEO, CACHE_ID, original_facts)[0], "eligibility-changed")
+            connection.rollback.assert_called_once()
+            self.assertTrue(self.directory.is_dir())
+            self.app.store.put_publication(pub)
+            self.facts = copy.deepcopy(original_facts)
+
+    def test_keeps_silent_container_that_restore_cannot_regenerate(self):
+        cache = self.setup_cache()
+        video_only = self.objects / KEY
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(self.fixture),
+                        "-an", "-c:v", "copy", str(video_only)], check=True, timeout=30)
+        shutil.rmtree(self.directory)
+        lib_audio.drop_source_cache(self.directory)
+        self.original = video_only.read_bytes()
+        self.sha = hashlib.sha256(self.original).hexdigest()
+        self.app.store.put_source(SourceRow(VIDEO, KEY, self.sha, "PURGED"))
+        status, body, _, _ = self.prepare()
+        self.assertEqual(status, 200, body)
+        self.a1 = json.loads(body)["a1Digest"]
+        self.files = {name: (self.directory / name).read_bytes() for name in ("original.mp4", *server.SOURCE_MEZZ_FILES)}
+        self.facts["original"] = pin(self.original, "original.mp4")
+        self.facts["mezz"] = {"validation": "verified", "sha256": self.sha, "a1Digest": self.a1,
+                              "files": {name: pin(self.files[name], name) for name in server.SOURCE_MEZZ_FILES}}
+        audio = self.directory / f"silent-{self.sha[:32]}.m4a"
+        original_silent = audio.read_bytes()
+        changed = video_only.with_name("changed.m4a")
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(audio), "-map", "0:a", "-c:a", "copy",
+                        "-metadata", "title=legacy writer", str(changed)], check=True, timeout=30)
+        changed.replace(audio)
+        self.assertNotEqual(audio.read_bytes(), original_silent)
+        lib_audio.drop_source_cache(self.directory)
+        lib_audio.build_audio_index(audio)
+        lib_audio.prepare_presentation(audio)
+        self.age(self.directory)
+        reason = cache.evict(VIDEO, CACHE_ID, self.facts)[0]
+        kept = audio.is_file()
+        self.assertEqual((reason, kept, self.prepare()[0]), ("silent-audio", True, 200))
+
     def test_nonreproducible_pcm_keeps_the_local_directory(self):
         self.setup_cache()
         with patch("source_cache._pcm_matches_mezz", return_value=False):
@@ -341,7 +509,15 @@ class SourceCacheTests(unittest.TestCase):
 
         before = download()
         self.age(self.directory)
+        self.facts["download"] = {**pin(before, "download.mp4"), "namespace": namespace}
+        self.assertEqual(self.evict(), "download-last-use")
         self.age(self.app.cache / "ns" / self.a1)
+        unproven = self.app.cache / "ns" / self.a1 / self.sha / ("e" * 64) / ("f" * 64) / "download.mp4"
+        unproven.parent.mkdir(parents=True)
+        unproven.write_bytes(self.original)
+        self.assertEqual(self.evict(), "download-unproven")
+        self.assertTrue(unproven.is_file())
+        unproven.unlink()
         self.assertEqual(self.evict(), "evicted")
         self.assertFalse((self.app.cache / "ns" / namespace / "download.mp4").exists())
         self.assertEqual(download(), before)
@@ -352,15 +528,32 @@ class SourceCacheTests(unittest.TestCase):
         old_id = hashlib.sha256(old.encode()).hexdigest()[:32]
         duplicate = self.directory.with_name(old_id)
         shutil.copytree(self.directory, duplicate)
-        prep = duplicate / "mezz.prep.json"
-        record = json.loads(prep.read_text())
-        record["prepare_ms"] = 1.25
-        prep.write_text(json.dumps(record))
         self.facts["oldKeys"] = [old]
         self.age(self.directory, NOW)
         cache.sweep()
         self.assertTrue(self.directory.exists())
         self.assertFalse(duplicate.exists())
+
+    def test_warm_internal_playback_and_download_with_busy_prepare_lock(self):
+        self.setup_cache()
+        ranges = [{"start": 0, "end": 2}]
+        origin = self.app._origin_for(VIDEO, CACHE_ID, ranges)
+        expected = origin.ensure_init()
+        self.app.store.put_revision(RevisionRow(REVISION, VIDEO, "intent", CACHE_ID, 1, "CURRENT"))
+        self.app.store.put_publication(PublicationRow(VIDEO, REVISION, 1, 1, 1, 1))
+        self.app._persist_ranges(REVISION, ranges)
+        server._write_namespace(self.app.cache, REVISION, origin.rev)
+        download = f"/internal/revisions/{REVISION}/download"
+        self.assertEqual(self.request("POST", download, {"automatic": True})[0], 202)
+        self.app.drain_downloads()
+        with patch.dict(os.environ, {"ORIGIN_SOURCE_CACHE_EVICTION": "off"}):
+            with self.app._source_prepare_lock(CACHE_ID):
+                status, body, _, _ = self.request("GET", f"/internal/revisions/{REVISION}/artifact/init.mp4")
+                self.assertEqual(status, 200, body)
+                self.assertEqual(body, expected)
+                status, body, _, _ = self.request("GET", download)
+                self.assertEqual(status, 200, body)
+                body.close()
 
     def test_internal_playback_restores_and_preserves_namespace(self):
         self.setup_cache()

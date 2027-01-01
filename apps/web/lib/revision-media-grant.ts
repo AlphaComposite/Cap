@@ -504,11 +504,15 @@ export function denyFlaggedPresign(input: {
 export async function readCurrentDownload(
 	videoId: string,
 	executor: SqlExecutor = db(),
-	options: { requireValidReceipt?: boolean } = {},
+	options: {
+		requireValidReceipt?: boolean;
+		includeMetadataIdentity?: boolean;
+	} = {},
 ) {
 	const result = await executor.execute(sql`
 		SELECT r.revisionId, r.videoId, r.generation, r.sourceId, v.ownerId, v.name,
 			p.publicationEpoch, p.policyEpoch, r.metadataSnapshot
+			${options.includeMetadataIdentity ? sql`, SHA2(CAST(r.metadataSnapshot AS CHAR CHARACTER SET utf8mb4), 256) AS metadataIdentity, @@global.server_uuid AS databaseId` : sql.empty()}
 		FROM video_publication p
 		JOIN edit_revision r ON BINARY r.revisionId = BINARY p.currentRevisionId AND BINARY r.videoId = BINARY p.videoId
 		JOIN videos v ON BINARY v.id = BINARY p.videoId
@@ -522,6 +526,8 @@ export async function readCurrentDownload(
 				publicationEpoch: number;
 				policyEpoch: number;
 				metadataSnapshot: unknown;
+				metadataIdentity?: string;
+				databaseId?: string;
 		  })
 		| undefined;
 	if (!row) return null;
@@ -548,6 +554,8 @@ export async function readCurrentDownload(
 		receipt,
 		name: row.name,
 		snapshot: hlsSnapshot(snapshot),
+		metadataIdentity: row.metadataIdentity,
+		databaseId: row.databaseId,
 		publicationEpoch: Number(row.publicationEpoch),
 		policyEpoch: Number(row.policyEpoch),
 	};

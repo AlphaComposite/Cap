@@ -665,7 +665,7 @@ class OriginApp:
                     return unavailable
                 directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
-                    self.source_cache.touch(root)
+                    self.source_cache.touch_source(root)
                     identities = {}
                     for filename in SOURCE_MEZZ_FILES:
                         fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -733,7 +733,7 @@ class OriginApp:
         if row is None or row.sha256 != expected:
             return self._json(409, {"error": "source_key_mismatch"})
         cache_id = cache_source_id(source_id)
-        with self.source_cache.use(video_id, cache_id, key=key, sha=expected, wait=True) as root:
+        with self.source_cache.use(video_id, cache_id, key=key, sha=expected) as root:
             if (root / RESTORED).is_file():
                 return self._peaks_locked(video_id, cache_id, key, expected, source_duration, root / "original.mp4")
             with self._source_prepare_lock(cache_id):
@@ -741,7 +741,7 @@ class OriginApp:
                     return self._peaks_locked(video_id, cache_id, key, expected, source_duration)
                 finally:
                     if root.is_dir():
-                        self.source_cache.touch(root)
+                        self.source_cache.touch_source(root)
 
     def _peaks_locked(
         self,
@@ -816,7 +816,7 @@ class OriginApp:
             return self._json(409, {"error": "source_key_mismatch"})
         # Overlapping editor opens share one build temp. Publishing a mezz before its
         # bind exists made the next open treat a corrupt file as ready and return 409.
-        with self.source_cache.use(video_id, cache_id, key=key, wait=True) as root:
+        with self.source_cache.use(video_id, cache_id, key=key) as root:
             if (root / RESTORED).is_file():
                 return self._prepare_restored_source(video_id, cache_id, source_id, key, root)
             with self._source_prepare_lock(cache_id):
@@ -834,7 +834,7 @@ class OriginApp:
                     return self._json(409, {"error": "source_key_mismatch"})
                 finally:
                     if root.is_dir():
-                        self.source_cache.touch(root)
+                        self.source_cache.touch_source(root)
 
     def _admit_prepare_key(self, video_id: str, key: str, *, original_prepare: bool = True) -> bool:
         if key.lower().endswith("result.mp4"):

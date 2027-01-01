@@ -1,10 +1,12 @@
 """Read-only publication projection. A owns the tables; this process never writes them."""
 from __future__ import annotations
 
+import json
 import os
 import queue
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -90,6 +92,9 @@ class StagedRelocation:
 
 
 class PublicationStore:
+    def eviction_fence(self, video_id: str, facts: dict, duplicate_key: str | None):
+        return nullcontext(False)
+
     def video(self, video_id: str) -> VideoRow | None:
         raise NotImplementedError
 
@@ -304,6 +309,67 @@ class MySQLPublication(PublicationStore):
                 return fetched if isinstance(fetched, dict) else None
         finally:
             self.pool.release(conn)
+
+    @contextmanager
+    def eviction_fence(self, video_id: str, facts: dict, duplicate_key: str | None):
+        conn = self.pool.acquire()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                conn.begin()
+                cur.execute(
+                    "SELECT p.currentRevisionId AS revisionId, r.generation, p.publicationEpoch, p.policyEpoch, "
+                    "v.owner_id AS ownerId, r.sourceId, SHA2(CAST(r.metadataSnapshot AS CHAR CHARACTER SET utf8mb4), 256) AS identity, "
+                    "@@global.server_uuid AS databaseId, "
+                    "s.liveKey, s.sha256, s.a1Digest, s.durableMezz "
+                    "FROM video_publication p "
+                    "JOIN edit_revision r ON r.revisionId=p.currentRevisionId AND BINARY r.videoId=BINARY p.videoId "
+                    "JOIN origin_video v ON v.id=p.videoId AND BINARY v.id=BINARY p.videoId "
+                    "JOIN revision_artifact_status a ON a.revisionId=r.revisionId AND a.artifact='download' "
+                    "JOIN source_object s ON s.videoId=p.videoId AND BINARY s.videoId=BINARY p.videoId "
+                    "WHERE p.videoId=%s AND BINARY p.videoId=BINARY %s AND BINARY r.revisionId=BINARY p.currentRevisionId "
+                    "AND p.currentGeneration=r.generation AND r.state='CURRENT' AND a.state='READY' "
+                    "AND s.relocationState='PURGED' AND @@global.read_only=0 AND @@global.super_read_only=0 FOR SHARE NOWAIT",
+                    (video_id, video_id),
+                )
+                row = cur.fetchone()
+                hls_keys = ("revisionId", "generation", "publicationEpoch", "policyEpoch", "ownerId", "sourceId",
+                            "identity", "databaseId")
+                if (not row or {key: row[key] for key in hls_keys} != facts["currentHls"]
+                        or row["liveKey"] != facts["liveKey"] or row["sha256"] != facts["mezz"]["sha256"]
+                        or row["a1Digest"] != facts["mezz"]["a1Digest"]
+                        or json.loads(row["durableMezz"] or "null") != facts["mezz"]):
+                    yield False
+                    return
+                cur.execute(
+                    "SELECT oldKey, newKey, sha256, state FROM source_relocation "
+                    "WHERE videoId=%s FOR SHARE NOWAIT",
+                    (video_id,),
+                )
+                relocations = cur.fetchall()
+                if any(record["state"] not in {"PURGED", "ABORTED"} for record in relocations):
+                    yield False
+                    return
+                if duplicate_key is not None:
+                    if not any(record == {"oldKey": duplicate_key, "newKey": row["liveKey"],
+                                         "sha256": row["sha256"], "state": "PURGED"} for record in relocations):
+                        yield False
+                        return
+                    cur.execute(
+                        "SELECT revisionId FROM edit_revision WHERE videoId=%s "
+                        "AND (BINARY sourceId=BINARY %s OR BINARY JSON_UNQUOTE(JSON_EXTRACT("
+                        "IF(JSON_VALID(sourceId), sourceId, '{}'), '$.key'))=BINARY %s) LIMIT 1 FOR SHARE NOWAIT",
+                        (video_id, duplicate_key, duplicate_key),
+                    )
+                    if cur.fetchone():
+                        yield False
+                        return
+            yield True
+        finally:
+            try:
+                conn.rollback()
+            finally:
+                self.pool.release(conn)
 
     def video(self, video_id: str) -> VideoRow | None:
         snap = self.authorize(video_id, "")

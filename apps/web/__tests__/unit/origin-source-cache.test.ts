@@ -111,8 +111,17 @@ describe("signed origin source cache requests", () => {
 			generation: 2,
 			publicationEpoch: 3,
 			policyEpoch: 4,
+			metadataIdentity: "1".repeat(64),
+			databaseId: "12345678-1234-1234-1234-123456789012",
 			sourceId: JSON.stringify({ sha256: SHA, key: KEY }),
-			receipt: { namespace: `${A1}/${SHA}/${A1}/${A1}` },
+			receipt: {
+				namespace: `${A1}/${SHA}/${A1}/${A1}`,
+				bucket: "download-fixture",
+				key: `owner/${VIDEO}/private/edited/current01/2/download.mp4`,
+				versionId: "version-download",
+				sha256: "d".repeat(64),
+				size: data.length,
+			},
 		});
 		mocks.verified.mockReturnValue(true);
 		mocks.send.mockImplementation(
@@ -142,9 +151,14 @@ describe("signed origin source cache requests", () => {
 		const response = await GET(request());
 		expect(response.status).toBe(200);
 		expect(await response.json()).toMatchObject({
-			currentHls: { revisionId: "current01", publicationEpoch: 3 },
+			currentHls: {
+				revisionId: "current01",
+				publicationEpoch: 3,
+				identity: "1".repeat(64),
+			},
 			mezz: source.durableMezz,
 			original: { versionId: "version-original.mp4", sha256: SHA },
+			download: { versionId: "version-download", sha256: "d".repeat(64) },
 			oldKeys: [`owner/${VIDEO}/result.mp4`],
 		});
 		expect(
@@ -152,6 +166,7 @@ describe("signed origin source cache requests", () => {
 		).toEqual([
 			undefined,
 			...DURABLE_MEZZ_FILES.map((name) => `version-${name}`),
+			"version-download",
 		]);
 	});
 
@@ -179,6 +194,36 @@ describe("signed origin source cache requests", () => {
 		expect(await (await GET(request())).json()).toMatchObject({
 			currentHls: null,
 			original: null,
+		});
+	});
+
+	it("withholds pins when the durable HLS identity changes within the same revision", async () => {
+		const current = await mocks.current();
+		mocks.current.mockResolvedValueOnce(current).mockResolvedValueOnce({
+			...current,
+			metadataIdentity: "2".repeat(64),
+		});
+		expect(await (await GET(request())).json()).toMatchObject({
+			currentHls: null,
+			original: null,
+			download: null,
+		});
+	});
+
+	it("withholds the export pin when the exact durable MP4 version is unavailable", async () => {
+		const original = mocks.send.getMockImplementation();
+		mocks.send.mockImplementation((command) =>
+			command.input.VersionId === "version-download"
+				? Promise.resolve({
+						VersionId: "replacement-version",
+						ContentLength: data.length,
+						$metadata: { httpStatusCode: 200 },
+					})
+				: original?.(command),
+		);
+		expect(await (await GET(request())).json()).toMatchObject({
+			currentHls: { revisionId: "current01" },
+			download: null,
 		});
 	});
 
