@@ -43,9 +43,8 @@ PENDING_PREFIX = "pending-evict-v5-"
 ACKING_PREFIX = "acking-evict-v5-"
 TRASH_PREFIX = "evict-v5-"
 RETAINED_PREFIX = "retained-evict-v5-"
-# Journals written by unreleased v4 builds could carry the deleting name before MySQL acknowledged the decision, so
-# recovery restores every v4 journal instead of trusting its name.
-LEGACY_REVERSIBLE = ("pending-evict-v4-", "acking-evict-v4-", "evict-v4-")
+# Journal names changed from v4 to v5 when the acknowledging step was added. No v4 build ever ran against a production
+# cache, so recovery ignores v4 names entirely: it neither restores nor deletes them.
 JOURNAL = "journal.json"
 FINGERPRINT = "original.fingerprint.json"
 
@@ -546,7 +545,7 @@ class SourceCache:
             _sync(parent)
         _sync(trash)
         if conflicts:
-            name = trash.name.split("evict-", 1)[1]
+            name = trash.name.removeprefix(PENDING_PREFIX).removeprefix(ACKING_PREFIX)
             trash.rename(trash.with_name(RETAINED_PREFIX + name))
             print(f"source-cache rollback-conflict cache={root.name} members={','.join(conflicts)}",
                   file=sys.stderr, flush=True)
@@ -559,19 +558,18 @@ class SourceCache:
         work = self.app.cache / "source-cache-work"
         if not work.is_dir():
             return
-        delete = os.environ.get("ORIGIN_SOURCE_CACHE_EVICTION") == "delete"
         with os.scandir(work) as entries:
             for entry in entries:
                 if not entry.is_dir(follow_symlinks=False):
                     continue
                 trash = Path(entry.path)
                 try:
-                    if entry.name.startswith((PENDING_PREFIX, ACKING_PREFIX, *LEGACY_REVERSIBLE)):
+                    if entry.name.startswith((PENDING_PREFIX, ACKING_PREFIX)):
                         if (trash / JOURNAL).is_file():
                             self._rollback(trash)
                         else:
                             trash.rmdir()
-                    elif entry.name.startswith(TRASH_PREFIX) or (delete and entry.name.startswith("evict-v3-")):
+                    elif entry.name.startswith(TRASH_PREFIX):
                         _sync(work)
                         shutil.rmtree(trash)
                 except (OSError, ValueError, KeyError, TypeError) as exc:

@@ -911,30 +911,20 @@ class SourceCacheTests(unittest.TestCase):
         self.assertEqual(self.directory.stat().st_ino, inode)
         self.assertEqual(list(work.iterdir()), [])
 
-    def test_legacy_v4_deleting_journal_is_restored_on_upgrade(self):
-        # A v4 build could name a journal "evict-v4-*" before MySQL acknowledged the decision; recovery must restore
-        # it rather than finish the deletion.
+    def test_legacy_journal_names_are_left_untouched(self):
+        # Older journal names never ran against a production cache; recovery neither restores nor deletes them.
         self.setup_cache()
-        inode = self.directory.stat().st_ino
-        cache = self.app.source_cache
-
-        class Died(BaseException):
-            pass
-
-        def die():
-            raise Died()
-
-        store = self.mysql_fence_store(die)
-        with (patch.object(self.app.store, "eviction_commit", store.eviction_commit, create=True),
-              patch.object(cache, "_rollback", lambda trash: None)):
-            with self.assertRaises(Died):
-                self.evict()
         work = self.app.cache / "source-cache-work"
-        (journal,) = list(work.iterdir())
-        journal.rename(work / ("evict-v4-" + journal.name.split("evict-v5-", 1)[1]))
-        cache.recover()
-        self.assertEqual(self.directory.stat().st_ino, inode)
-        self.assertEqual(list(work.iterdir()), [])
+        work.mkdir(exist_ok=True)
+        names = ("evict-v3-a", "pending-evict-v4-b", "acking-evict-v4-c", "evict-v4-d")
+        for name in names:
+            (work / name).mkdir()
+            (work / name / "marker").write_bytes(b"keep")
+        with patch.dict(os.environ, {"ORIGIN_SOURCE_CACHE_EVICTION": "delete"}):
+            self.app.source_cache.recover()
+        self.assertEqual(sorted(p.name for p in work.iterdir()), sorted(names))
+        self.assertTrue(all((work / name / "marker").read_bytes() == b"keep" for name in names))
+        self.assertTrue(self.directory.exists())
 
     def test_failed_final_rename_leaves_journal_reversible(self):
         # If the acknowledged journal cannot take its committed name, the source is restored, not deleted.
