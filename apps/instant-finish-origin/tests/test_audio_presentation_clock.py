@@ -1,8 +1,10 @@
 import json
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
@@ -12,6 +14,8 @@ import lib_audio
 import lib_origin
 import mezzanine
 import server
+from publication import MemoryPublication, RevisionRow
+from storage import LocalObjectStore
 
 
 def _edit_audio_track(data: bytes, parent: bytes = b"") -> bytes:
@@ -82,6 +86,75 @@ class AudioPresentationClock(unittest.TestCase):
         self.assertEqual(lib_audio.presentation_pcm_path(self.source).read_bytes(), main_pcm)
         self.assert_no_timestamped_pcm()
 
+    def test_v1_revision_and_pcm_are_isolated_from_strict_policy(self) -> None:
+        self.fixture(4, "aselect=not(between(t\\,1\\,2.2))")
+        previous_policy = "packet-timestamps-v1"
+        with mock.patch.object(lib_audio, "TIMESTAMPED_PCM", previous_policy):
+            previous = self.prepare_origin(4)
+        previous.ensure_init()
+        previous.ensure(0)
+        previous_meta = lib_audio.presentation_meta_path(self.source, previous_policy)
+        previous_record = json.loads(previous_meta.read_text())
+        del previous_record["strict_decode"]
+        previous_meta.write_text(json.dumps(previous_record))
+
+        revision = RevisionRow("old-audio", "audio-video", "intent", "audio-source", 1, "CURRENT")
+        store = MemoryPublication()
+        store.put_revision(revision)
+        app = server.OriginApp(store, LocalObjectStore(self.root / "objects"), previous.cache_root, b"g" * 32, b"s" * 32)
+        app._persist_ranges(revision.revision_id, previous.ranges)
+        server._write_namespace(app.cache, revision.revision_id, previous.rev)
+        with mock.patch.object(app, "_source_files", return_value=(self.mezz, self.source, previous.source_sha256)):
+            with self.subTest("previous revision"):
+                with mock.patch.object(lib_audio, "prepare_presentation", wraps=lib_audio.prepare_presentation) as prepare:
+                    for artifact in ("playlist.m3u8", "init.mp4", "seg/0.m4s"):
+                        match = server.ARTIFACT_RE.match(f"/internal/revisions/{revision.revision_id}/artifact/{artifact}")
+                        self.assertIsNotNone(match)
+                        self.assertEqual(app._internal_artifact(match)[:2], (500, b"unavailable"))
+                    with self.assertRaisesRegex(lib_origin.CacheIntegrityError, "revision binding.*supported"):
+                        app._origin_for(revision.video_id, revision.source_id, previous.ranges, revision_id=revision.revision_id)
+                    prepare.assert_not_called()
+            with self.subTest("fresh revision"):
+                fresh = app._origin_for(revision.video_id, revision.source_id, previous.ranges)
+                self.assertEqual(fresh.pcm_decode, "packet-timestamps-v2")
+                self.assertNotEqual(fresh.rev, previous.rev)
+                fresh_meta = lib_audio.presentation_meta_path(self.source, fresh.pcm_decode)
+                self.assertEqual(json.loads(fresh_meta.read_text())["decode"], fresh.pcm_decode)
+                self.assertEqual(json.loads(previous_meta.read_text()), previous_record)
+                self.assertEqual(server._namespace(app.cache, revision.revision_id), previous.rev)
+
+    def test_non_aac_detection_does_not_decode_frames(self) -> None:
+        source = self.root / "audio.ogg"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:d=1", "-c:a", "libopus", str(source)],
+            check=True, timeout=30,
+        )
+        with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as processes:
+            self.assertFalse(lib_audio.has_timestamp_discontinuity(source, Fraction(1)))
+        self.assertEqual([call.args[0][0] for call in processes.call_args_list], ["ffprobe"])
+
+    def test_frame_scan_kills_and_reaps_timed_out_child(self) -> None:
+        self.fixture(1)
+        popen = subprocess.Popen
+        scans = []
+
+        def partial_frame(command, *args, **kwargs):
+            if "asettb=1/sr,ashowinfo" not in command:
+                return popen(command, *args, **kwargs)
+            script = "import os, time; os.write(2, b'partial frame'); time.sleep(20)"
+            process = popen([sys.executable, "-c", script], *args, **kwargs)
+            scans.append(process)
+            return process
+
+        with mock.patch.object(subprocess, "Popen", side_effect=partial_frame), mock.patch.object(
+            server.limits, "timeout_for_duration", return_value=0.25,
+        ):
+            with self.assertRaisesRegex(server.limits.InputRejected, "subprocess timeout"):
+                lib_audio.probe_audio_clock(self.source, Fraction(1))
+        self.assertEqual(len(scans), 1)
+        self.assertIsNotNone(scans[0].returncode)
+        self.assertTrue(scans[0].stderr.closed)
+
     def test_damaged_packet_cannot_commit_timestamped_pcm(self) -> None:
         self.fixture(4, "aselect=not(between(t\\,1\\,2.2)),asetpts=PTS+0.25/TB", rate=44100)
         packets = json.loads(subprocess.check_output(
@@ -109,16 +182,14 @@ class AudioPresentationClock(unittest.TestCase):
         self.fixture(2, "asetpts=PTS+if(gte(T\\,1)\\,4/TB\\,0)")
         with mock.patch.object(server.limits, "MAX_DURATION_S", 5), mock.patch.object(
             subprocess, "run", wraps=subprocess.run,
-        ) as runs:
+        ) as runs, mock.patch.object(lib_audio, "_probe_audio_clock", wraps=lib_audio._probe_audio_clock) as scans:
             origin = self.prepare_origin(2)
         self.assertEqual(origin.pcm_decode, lib_audio.TIMESTAMPED_PCM)
-        clock_runs = [
-            call for call in runs.call_args_list
-            if "asettb=1/sr,ashowinfo" in call.args[0] or "-xerror" in call.args[0]
-        ]
-        self.assertEqual(len(clock_runs), 2)
-        for call in clock_runs:
-            self.assertEqual(call.kwargs["timeout"], server.limits.timeout_for_duration(2))
+        scan_timeout = server.limits.timeout_for_duration(2)
+        self.assertTrue(scans.called)
+        self.assertEqual({call.args[2] for call in scans.call_args_list}, {scan_timeout})
+        decode_timeouts = [call.kwargs["timeout"] for call in runs.call_args_list if "-xerror" in call.args[0]]
+        self.assertEqual(decode_timeouts, [scan_timeout])
         pcm = lib_audio.presentation_pcm_path(self.source, lib_audio.TIMESTAMPED_PCM)
         self.assertGreater(pcm.stat().st_size, 5 * lib_audio.SR * 8)
         self.assertLessEqual(pcm.stat().st_size, (2 * lib_audio.SR + lib_audio.TAIL_SILENCE_MAX) * 8)

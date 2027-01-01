@@ -16,10 +16,12 @@ import math
 import os
 import queue
 import re
+import selectors
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
@@ -33,7 +35,7 @@ SR = 48000
 _PRESENTATION_AUDIO_STREAM = "0:a:0"
 _AUDIO_FRAME = re.compile(rb"\[Parsed_ashowinfo_\d+ @ [^\]]+\] n:\d+ pts:(\S+) .*? rate:(\d+) nb_samples:(\d+)")
 FRAME = 1024
-TIMESTAMPED_PCM = "packet-timestamps-v1"
+TIMESTAMPED_PCM = "packet-timestamps-v2"
 PRE_FRAMES = 2
 POST_FRAMES = 2
 PRE_ROLL = PRE_FRAMES * FRAME
@@ -370,46 +372,85 @@ def probe_audio_clock(source: Path, video_duration: Fraction) -> AudioClock:
 
 
 @lru_cache(maxsize=32)
-def _probe_audio_clock(source: Path, _source_sha: str, timeout: float) -> AudioClock:
+def _probe_audio_codec(source: Path, _source_sha: str) -> str:
     stream = limits.run_cmd(
         ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
          "-of", "csv=p=0", str(source)],
-        limits.PROBE_TIMEOUT_S, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        limits.PROBE_TIMEOUT_S, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
     )
-    decoded = limits.run_cmd(
-        ["ffmpeg", "-hide_banner", "-loglevel", "info", "-nostats", "-nostdin", "-copyts", "-i", str(source),
-         "-map", _PRESENTATION_AUDIO_STREAM, "-vn", "-af", "asettb=1/sr,ashowinfo", "-f", "null", "-"],
-        timeout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False,
-    )
-    if decoded.returncode:
-        raise AudioRejected(decoded.stderr.decode("utf-8", "replace")[-2000:])
+    codecs = stream.stdout.split()
+    if not codecs:
+        raise AudioRejected(f"refusing source with no decodable audio stream: {source.name}")
+    return codecs[0].decode("ascii")
+
+
+def _decoded_audio_frames(source: Path, timeout: float) -> Generator[re.Match[bytes], None, None]:
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "info", "-nostats", "-nostdin", "-copyts", "-i", str(source),
+        "-map", _PRESENTATION_AUDIO_STREAM, "-vn", "-af", "asettb=1/sr,ashowinfo", "-f", "null", "-",
+    ]
+    pending = tail = b""
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as readable, subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            fd = process.stderr.fileno()
+            readable.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not readable.select(remaining):
+                    raise limits.InputRejected("subprocess timeout")
+                chunk = os.read(fd, 64 * 1024)
+                if not chunk:
+                    yield from _AUDIO_FRAME.finditer(pending)
+                    break
+                tail = (tail + chunk)[-2000:]
+                lines, _, pending = (pending + chunk).rpartition(b"\n")
+                pending = pending[-8192:]
+                yield from _AUDIO_FRAME.finditer(lines)
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise AudioRejected(tail.decode("utf-8", "replace"))
+        except subprocess.TimeoutExpired as exc:
+            raise limits.InputRejected("subprocess timeout") from exc
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+@lru_cache(maxsize=32)
+def _probe_audio_clock(source: Path, source_sha: str, timeout: float) -> AudioClock:
+    codec = _probe_audio_codec(source, source_sha)
     rate = None
     end = 0
     previous_end = None
     gaps = overlaps = 0
-    for frame in _AUDIO_FRAME.finditer(decoded.stderr):
-        pts, input_rate, samples = frame.groups()
-        if pts == b"NOPTS":
-            raise AudioRejected(f"refusing decoded audio without presentation timestamps: {source.name}")
-        frame_rate = int(input_rate)
-        if rate is not None and rate != frame_rate:
-            raise AudioRejected(f"refusing decoded audio with a variable sample rate: {source.name}")
-        rate = frame_rate
-        start = int(pts)
-        if previous_end is not None:
-            delta = start - previous_end
-            gaps += delta > FRAME
-            overlaps += delta < -FRAME
-        previous_end = start + int(samples)
-        end = max(end, previous_end)
+    with closing(_decoded_audio_frames(source, timeout)) as frames:
+        for frame in frames:
+            pts, input_rate, samples = frame.groups()
+            if pts == b"NOPTS":
+                raise AudioRejected(f"refusing decoded audio without presentation timestamps: {source.name}")
+            frame_rate = int(input_rate)
+            if rate is not None and rate != frame_rate:
+                raise AudioRejected(f"refusing decoded audio with a variable sample rate: {source.name}")
+            rate = frame_rate
+            start = int(pts)
+            if previous_end is not None:
+                delta = start - previous_end
+                gaps += delta > FRAME
+                overlaps += delta < -FRAME
+            previous_end = start + int(samples)
+            end = max(end, previous_end)
     if rate is None:
         raise AudioRejected(f"refusing source with no decodable audio frames: {source.name}")
-    return AudioClock(stream.stdout.decode("ascii").strip(), rate, math.ceil(Fraction(end * SR, rate)), gaps, overlaps)
+    return AudioClock(codec, rate, math.ceil(Fraction(end * SR, rate)), gaps, overlaps)
 
 
 def has_timestamp_discontinuity(source: Path, video_duration: Fraction) -> bool:
+    if _probe_audio_codec(source, _sha256(source)) != "aac":
+        return False
     clock = probe_audio_clock(source, video_duration)
-    return clock.codec == "aac" and bool(clock.gaps or clock.overlaps)
+    return bool(clock.gaps or clock.overlaps)
 
 
 def presentation_decoders(source: Path, video_duration: Fraction, *, bound: bool) -> Iterator[str | None]:
@@ -479,6 +520,8 @@ def prepare_presentation(
     sha. POST /internal/sources/{videoId}/prepare at upload time is what should
     populate it; editor-open remains the fallback.
     """
+    if decode is not None and decode != TIMESTAMPED_PCM:
+        raise ValueError(f"unsupported presentation PCM policy: {decode}")
     dest = presentation_pcm_path(source, decode)
     meta = presentation_meta_path(source, decode)
     source_sha = _sha256(source)

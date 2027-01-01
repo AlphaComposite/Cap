@@ -46,6 +46,10 @@ class CacheIntegrityError(RuntimeError):
     pass
 
 
+class RevisionBindingMismatch(CacheIntegrityError):
+    pass
+
+
 class MezzanineRequired(RuntimeError):
     pass
 
@@ -1150,7 +1154,7 @@ class Origin:
             if expected_rev is None or self.rev == expected_rev:
                 break
         else:
-            raise CacheIntegrityError("intent mismatch")
+            raise RevisionBindingMismatch("intent mismatch: revision binding does not match a supported encoder and audio policy")
         self.pcm_decode = decode
         if self.pcm_decode is not None:
             lib_audio.prepare_presentation(self.audio_source, decode=self.pcm_decode, video_duration=video_duration)
