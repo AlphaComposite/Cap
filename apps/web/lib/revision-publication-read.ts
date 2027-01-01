@@ -577,7 +577,12 @@ export async function readEditorPreparation(
 				sourcePrepare === "failed"
 					? String(pending?.payload?.error ?? "Preparing for editing failed")
 					: undefined,
-			identity: { source, relocations, pending, editorOpenable: openable },
+			identity: {
+				source: sourcePreparationIdentity(source),
+				relocations,
+				pending,
+				editorOpenable: openable,
+			},
 		};
 	} catch {
 		return {
@@ -586,6 +591,14 @@ export async function readEditorPreparation(
 			identity: null,
 		};
 	}
+}
+
+export function sourcePreparationIdentity<T extends Record<string, unknown>>(
+	source: T | undefined,
+): Omit<T, "durableMezz"> | undefined {
+	if (!source) return;
+	const { durableMezz: _durableMezz, ...identity } = source;
+	return identity;
 }
 
 async function openSourcePrepare(

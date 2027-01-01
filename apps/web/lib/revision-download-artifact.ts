@@ -45,7 +45,7 @@ export type DownloadIdentity = Pick<
 >;
 export const DOWNLOAD_TRANSFER_MS = 10 * 60 * 1000;
 export const DOWNLOAD_TRANSFER_MAX_MS = 2 * 60 * 60 * 1000;
-const PART_BYTES = 8 * 1024 * 1024;
+export const PART_BYTES = 8 * 1024 * 1024;
 // ponytail: Spool ceiling is available space minus 10 GiB for MySQL and the origin cache.
 const DOWNLOAD_SCRATCH_RESERVE_BYTES = 10 * 1024 ** 3;
 const SHA = /^[a-f0-9]{64}$/;
@@ -98,7 +98,7 @@ function transientDownloadError(error: unknown, depth = 0): boolean {
 	);
 }
 
-async function retryDownloadUpload<T>(
+export async function retryDownloadUpload<T>(
 	operation: () => Promise<T>,
 	signal: AbortSignal,
 ): Promise<T> {
@@ -357,33 +357,11 @@ export async function persistRevisionDownload(input: {
 		if (!versionId || versionId === "null")
 			throw new Error("DownloadVersionMissing");
 		const sha256 = hash.digest("hex");
-		const readback = await client.send(
-			new GetObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId }),
-			options,
+		await verifyArtifactReadback(
+			client,
+			{ bucket, key, versionId, size, sha256 },
+			input.signal,
 		);
-		try {
-			if (
-				readback.VersionId !== versionId ||
-				readback.ContentLength !== size ||
-				!readback.Body ||
-				readback.$metadata.httpStatusCode !== 200 ||
-				readback.ContentRange
-			)
-				throw new Error("DownloadReadbackIdentityMismatch");
-			addAbortSignal(input.signal, readback.Body as Readable);
-			const independent = createHash("sha256");
-			let readBytes = 0;
-			for await (const chunk of readback.Body as AsyncIterable<Uint8Array>) {
-				input.signal.throwIfAborted();
-				readBytes += chunk.byteLength;
-				if (readBytes > size) throw new Error("DownloadReadbackLengthMismatch");
-				independent.update(chunk);
-			}
-			if (readBytes !== size || independent.digest("hex") !== sha256)
-				throw new Error("DownloadReadbackMismatch");
-		} finally {
-			(readback.Body as { destroy?: () => void } | undefined)?.destroy?.();
-		}
 		input.signal.throwIfAborted();
 		const receipt: DownloadReceipt = {
 			...input.identity,
@@ -400,6 +378,46 @@ export async function persistRevisionDownload(input: {
 		return receipt;
 	} finally {
 		if (body && !body.locked) await body.cancel().catch(() => {});
+	}
+}
+
+export async function verifyArtifactReadback(
+	client: S3Client,
+	{
+		bucket,
+		key,
+		versionId,
+		size,
+		sha256,
+	}: Pick<DownloadReceipt, "bucket" | "key" | "versionId" | "size" | "sha256">,
+	signal: AbortSignal,
+): Promise<void> {
+	const readback = await client.send(
+		new GetObjectCommand({ Bucket: bucket, Key: key, VersionId: versionId }),
+		{ abortSignal: signal },
+	);
+	try {
+		if (
+			readback.VersionId !== versionId ||
+			readback.ContentLength !== size ||
+			!readback.Body ||
+			readback.$metadata.httpStatusCode !== 200 ||
+			readback.ContentRange
+		)
+			throw new Error("DownloadReadbackIdentityMismatch");
+		addAbortSignal(signal, readback.Body as Readable);
+		const independent = createHash("sha256");
+		let readBytes = 0;
+		for await (const chunk of readback.Body as AsyncIterable<Uint8Array>) {
+			signal.throwIfAborted();
+			readBytes += chunk.byteLength;
+			if (readBytes > size) throw new Error("DownloadReadbackLengthMismatch");
+			independent.update(chunk);
+		}
+		if (readBytes !== size || independent.digest("hex") !== sha256)
+			throw new Error("DownloadReadbackMismatch");
+	} finally {
+		(readback.Body as { destroy?: () => void } | undefined)?.destroy?.();
 	}
 }
 

@@ -337,6 +337,13 @@
 			"when": 1790364083513,
 			"tag": "0047_brown_spitfire",
 			"breakpoints": true
+		},
+		{
+			"idx": 48,
+			"version": "5",
+			"when": 1797024338456,
+			"tag": "0048_daily_human_cannonball",
+			"breakpoints": true
 		}
 	]
 }

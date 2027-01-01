@@ -151,6 +151,29 @@ beforeEach(() => {
 });
 
 describe("owner-only read-only projection", () => {
+	it.each(["current", "preparing"])(
+		"keeps %s readiness stable while a durable mezz lease changes",
+		async (mode) => {
+			mocks.flag.mockReturnValue(true);
+			sourceRows = [{ videoId: "video", durableMezz: null }];
+			const claimMezz = async () => {
+				sourceRows = [
+					{ videoId: "video", durableMezz: { leaseToken: "fixture-lease" } },
+				];
+				return true;
+			};
+			if (mode === "current") {
+				mocks.artifact.mockImplementationOnce(claimMezz);
+			} else {
+				mocks.publication.mockResolvedValue(null);
+				mocks.legacy.mockImplementationOnce(claimMezz);
+			}
+			expect((await getEditReadiness("video" as never, false)).status).toBe(
+				"ready",
+			);
+		},
+	);
+
 	it("reads current playback artifacts once and uses a narrower identity fence", async () => {
 		mocks.flag.mockReturnValue(true);
 		video.transcriptionStatus = "COMPLETE";

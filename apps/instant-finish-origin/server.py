@@ -36,6 +36,13 @@ MEDIA_RE = re.compile(
 SOURCE_PREPARE_RE = re.compile(r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64})/prepare$")
 SOURCE_PEAKS_RE = re.compile(r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64})/peaks$")
 SOURCE_SELECT_RE = re.compile(r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64})/select-frames$")
+SOURCE_MEZZ_RE = re.compile(
+    r"^/internal/sources/(?P<video>[A-Za-z0-9_-]{8,64})/mezz/(?P<source>[a-f0-9]{32})/"
+    r"(?P<sha>[a-f0-9]{64})/(?P<a1>[a-f0-9]{64})/(?P<name>[a-z0-9.-]+)$"
+)
+SOURCE_MEZZ_FILES = (
+    "mezz.mp4", "mezz.source-bind.json", "mezz.prep.json", "mezz.keyframes.json", "mezz.frames.json",
+)
 REVISION_PREPARE_RE = re.compile(r"^/internal/revisions/(?P<rev>[A-Za-z0-9_-]{8,128})/prepare$")
 REVISION_DOWNLOAD_RE = re.compile(r"^/internal/revisions/(?P<rev>[A-Za-z0-9_-]{8,128})/download$")
 REVISION_CAPTION_RE = re.compile(r"^/internal/revisions/(?P<rev>[A-Za-z0-9_-]{8,128})/captions$")
@@ -489,6 +496,12 @@ class OriginApp:
         download = REVISION_DOWNLOAD_RE.match(path)
         if download and method in {"GET", "HEAD"}:
             return self._internal_download(download.group("rev"))
+        mezz = SOURCE_MEZZ_RE.fullmatch(path)
+        if mezz and method == "GET":
+            status, response, content_type, extra = self._internal_source_mezz(mezz)
+            if status == 404:
+                extra["X-Cap-Mezz-Route"] = "1"
+            return status, response, content_type, extra
         if method != "POST":
             return self._text(405, b"method")
         source = SOURCE_PREPARE_RE.match(path)
@@ -624,6 +637,68 @@ class OriginApp:
                 found = threading.Lock()
                 self._prepare_locks[cache_id] = found
             return found
+
+    def _internal_source_mezz(self, match: re.Match) -> tuple[int, bytes | StreamedBody, str, dict[str, str]]:
+        video_id, source_id, sha, a1, name = match.groups()
+        if name not in SOURCE_MEZZ_FILES:
+            return self._text(404, b"not found")
+        unavailable = self._text(409, b"prepared source unavailable")
+        streams: dict[str, BinaryIO] = {}
+        try:
+            cache_id = _safe(self._cache_id(video_id, source_id))
+            root = self.cache / "sources" / cache_id
+            lock = self._source_prepare_lock(cache_id)
+            if not lock.acquire(blocking=False):
+                return unavailable
+            try:
+                if self._cache_id(video_id, source_id) != cache_id:
+                    return unavailable
+                directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    identities = {}
+                    for filename in SOURCE_MEZZ_FILES:
+                        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                        try:
+                            stream = os.fdopen(fd, "rb")
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        streams[filename] = stream
+                        info = os.fstat(stream.fileno())
+                        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                            return unavailable
+                        identities[filename] = _download_identity(info, "")
+                finally:
+                    os.close(directory)
+            finally:
+                lock.release()
+            mezz = root / "mezz.mp4"
+            bind_bytes = streams["mezz.source-bind.json"].read(4097)
+            if len(bind_bytes) > 4096:
+                return unavailable
+            bind = load_source_bind(mezz, data=bind_bytes)
+            if not isinstance(bind, dict) or bind.get("source_sha256") != sha or bind.get("mezz_sha256") != a1:
+                return unavailable
+            lib_origin.load_keyframes(
+                mezz, a1,
+                index_bytes=streams["mezz.keyframes.json"].read(),
+                prep_bytes=streams["mezz.prep.json"].read(),
+            )
+            ticks, durs = lib_origin.load_frames(mezz, data=streams["mezz.frames.json"].read())
+            lib_origin.source_end_ticks(ticks, durs)
+            snapshot = hashlib.sha256(repr(identities).encode()).hexdigest()
+            body = StreamedBody(root / name, streams.pop(name), identities[name])
+            return 200, body, "video/mp4" if name == "mezz.mp4" else "application/json", {
+                "Cache-Control": NO_STORE,
+                "X-Cap-Mezz-Snapshot": snapshot,
+            }
+        except FileNotFoundError:
+            return unavailable if streams else self._text(404, b"not found")
+        except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError):
+            return unavailable
+        finally:
+            for stream in streams.values():
+                stream.close()
 
     def _prepare_peaks(self, video_id: str, headers) -> tuple[int, bytes, str, dict[str, str]]:
         try:
@@ -2245,8 +2320,9 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, request_handler, max_inflight: int) -> None:
         super().__init__(server_address, request_handler)
         self.admit = threading.BoundedSemaphore(max(1, max_inflight))
+        self.admit_mezz = threading.BoundedSemaphore(1)
         # ponytail: 16 extra connections for bounded cache reads; resize only from measured demand.
-        self.connections = threading.BoundedSemaphore(max(1, max_inflight) + 16)
+        self.connections = threading.BoundedSemaphore(max(1, max_inflight) + 16 + 1)
 
     def process_request(self, request, client_address) -> None:
         if not self.connections.acquire(blocking=False):
@@ -2337,19 +2413,22 @@ def serve(app: OriginApp, host: str, port: int) -> ThreadingHTTPServer:
             try:
                 path = urlparse(self.path).path
                 match = MEDIA_RE.fullmatch(path) or ARTIFACT_RE.fullmatch(path)
+                mezz = method == "GET" and SOURCE_MEZZ_RE.fullmatch(path) is not None
             except ValueError:
                 match = None
+                mezz = False
             side = method in {"GET", "HEAD"} and match is not None and (
                 match.groupdict().get("kind") or match.groupdict().get("name")
             ) in SIDE_CONTENT_TYPES
-            if not side and not httpd.admit.acquire(blocking=False):
+            admit = httpd.admit_mezz if mezz else httpd.admit
+            if not side and not admit.acquire(blocking=False):
                 self._emit(503, b"overloaded\n", "text/plain", {"Retry-After": limits.RETRY_AFTER_S})
                 return
             try:
                 self._dispatch_admitted(method, headers)
             finally:
                 if not side:
-                    httpd.admit.release()
+                    admit.release()
 
         def _dispatch_admitted(self, method: str, headers=None) -> None:
             hdrs = headers if headers is not None else {key: value for key, value in self.headers.items()}

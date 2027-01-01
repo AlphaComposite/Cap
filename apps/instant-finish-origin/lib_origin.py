@@ -996,26 +996,28 @@ def sidecar_path(path: Path) -> Path:
     return path.with_name(path.name + ".bind.json")
 
 
-def load_frames(mezz: Path) -> tuple[list[int], list[int]]:
+def load_frames(mezz: Path, *, data: bytes | None = None) -> tuple[list[int], list[int]]:
     path = mezz.with_suffix(".frames.json")
-    if not path.is_file():
+    if data is None and not path.is_file():
         raise MezzanineRequired("frame table missing; prepare the mezzanine before serving")
-    record = json.loads(path.read_text())
+    record = json.loads(path.read_text() if data is None else data.decode())
     return list(record["pts_tick"]), list(record["dur_tick"])
 
 
-def load_keyframes(mezz: Path, mezz_sha: str) -> tuple[list[dict], dict]:
+def load_keyframes(
+    mezz: Path, mezz_sha: str, *, index_bytes: bytes | None = None, prep_bytes: bytes | None = None,
+) -> tuple[list[dict], dict]:
     dest = mezz.with_suffix(".keyframes.json")
     prep = mezz.with_suffix(".prep.json")
-    if not dest.is_file() or not prep.is_file():
+    if (index_bytes is None and not dest.is_file()) or (prep_bytes is None and not prep.is_file()):
         raise MezzanineRequired("keyframe index missing; prepare the mezzanine before serving")
-    rows = json.loads(dest.read_text())
-    record = json.loads(prep.read_text())
+    rows = json.loads(dest.read_text() if index_bytes is None else index_bytes.decode())
+    record = json.loads(prep.read_text() if prep_bytes is None else prep_bytes.decode())
     if not rows or rows[0].get("index") != 0:
         raise RuntimeError("keyframe index invalid")
     if record.get("mezz_sha256") != mezz_sha:
         raise CacheIntegrityError("keyframe index is not bound to this mezzanine")
-    if record.get("index_sha256") != hashlib.sha256(dest.read_bytes()).hexdigest():
+    if record.get("index_sha256") != hashlib.sha256(dest.read_bytes() if index_bytes is None else index_bytes).hexdigest():
         raise CacheIntegrityError("keyframe index digest mismatch")
     key_source = record.get("keyframe_source")
     if key_source is None and record.get("prepare_ms_source") == "stss":

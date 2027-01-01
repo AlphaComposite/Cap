@@ -187,6 +187,18 @@ export type OriginClient = {
 		headers: Headers;
 		body: ReadableStream<Uint8Array> | null;
 	}>;
+	streamSourceMezz?(input: {
+		videoId: string;
+		sourceKey: string;
+		sha256: string;
+		a1Digest: string;
+		name: string;
+		signal: AbortSignal;
+	}): Promise<{
+		status: number;
+		headers: Headers;
+		body: ReadableStream<Uint8Array> | null;
+	}>;
 	writeCaptions?(input: {
 		videoId: string;
 		revisionId: string;
@@ -368,6 +380,15 @@ export function httpOriginClient(signal?: AbortSignal): OriginClient {
 				throw new Error("HlsArtifactInvalid");
 			const path = `/internal/revisions/${input.revisionId}/artifact/${input.name}`;
 			const response = await signedFetch(path, "GET", "", input.signal);
+			return {
+				status: response.status,
+				headers: new Headers([...response.headers]),
+				body: response.body as ReadableStream<Uint8Array> | null,
+			};
+		},
+		async streamSourceMezz(input) {
+			const path = `/internal/sources/${encodeURIComponent(input.videoId)}/mezz/${originSourceId(input.sourceKey)}/${encodeURIComponent(input.sha256)}/${encodeURIComponent(input.a1Digest)}/${encodeURIComponent(input.name)}`;
+			const response = await signedFetch(path, "GET", "", input.signal, false);
 			return {
 				status: response.status,
 				headers: new Headers([...response.headers]),

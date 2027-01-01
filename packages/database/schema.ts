@@ -702,6 +702,7 @@ export const sourceObject = mysqlTable("source_object", {
 	timebase: varchar("timebase", { length: 32 }),
 	frameMode: varchar("frameMode", { length: 16 }),
 	a1Digest: varchar("a1Digest", { length: 64 }),
+	durableMezz: json("durableMezz").$type<Record<string, unknown>>(),
 	indexId: varchar("indexId", { length: 128 }),
 	warmExpiresAt: datetime("warmExpiresAt", { fsp: 3 }),
 });
