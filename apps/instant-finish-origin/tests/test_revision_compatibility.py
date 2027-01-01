@@ -42,6 +42,7 @@ class RevisionCompatibilityTests(unittest.TestCase):
         for mock in (
             patch("lib_origin.cached_mezz_index", side_effect=lambda _: ("a" * 64, SimpleNamespace(timescale=1000, width=320, height=180, has_b_frames=False), self.ticks, self.durs, self.keys, {})),
             patch("lib_audio.load_audio_index", return_value=(SimpleNamespace(source_sha256="b" * 64), {})),
+            patch("lib_audio.has_timestamp_discontinuity", return_value=False),
             patch("lib_audio.audio_source_for", return_value=self.audio),
             patch("lib_origin.encoder_implementation_ids", return_value={"audio": "frozen-aac", "video": "frozen-x264"}),
             patch("lib_origin.encoder_threads", return_value="2"),
@@ -252,6 +253,16 @@ class RevisionCompatibilityTests(unittest.TestCase):
         with self.assertRaises(lib_origin.CacheIntegrityError):
             server._write_namespace(self.cache, REV, "d" * 64)
         self.assertEqual(server._namespace(self.cache, REV), self.content_hash)
+
+    def test_current_revision_without_namespace_cannot_be_reprepared(self):
+        server._namespace_path(self.cache, REV).unlink()
+        body = json.dumps({"videoId": VIDEO, "sourceId": SOURCE, "keepRanges": RANGES}).encode()
+        with patch.object(self.app, "_origin_for") as build:
+            status, payload, _, _ = self.app._prepare_revision(REV, {"_body": body})
+        build.assert_not_called()
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(payload)["error"], "intent_mismatch")
+        self.assertFalse(server._namespace_path(self.cache, REV).exists())
 
     def test_unknown_namespace_is_rejected_without_creating_origin_cache(self):
         server._namespace_path(self.cache, REV).write_text("d" * 64)

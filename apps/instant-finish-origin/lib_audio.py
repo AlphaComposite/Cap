@@ -18,15 +18,19 @@ import queue
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import limits
+from storage import atomic_write
 
 SR = 48000
 _PRESENTATION_AUDIO_STREAM = "0:a:0"
 FRAME = 1024
+TIMESTAMPED_PCM = "packet-timestamps-v1"
 PRE_FRAMES = 2
 POST_FRAMES = 2
 PRE_ROLL = PRE_FRAMES * FRAME
@@ -177,12 +181,14 @@ def index_prep_path(source: Path) -> Path:
     return source.with_suffix(source.suffix + ".aprep.json")
 
 
-def presentation_pcm_path(source: Path) -> Path:
-    return source.with_suffix(source.suffix + ".ppcm")
+def presentation_pcm_path(source: Path, decode: str | None = None) -> Path:
+    suffix = f".ppcm.{decode}" if decode else ".ppcm"
+    return source.with_suffix(source.suffix + suffix)
 
 
-def presentation_meta_path(source: Path) -> Path:
-    return source.with_suffix(source.suffix + ".ppcm.json")
+def presentation_meta_path(source: Path, decode: str | None = None) -> Path:
+    pcm = presentation_pcm_path(source, decode)
+    return pcm.with_suffix(pcm.suffix + ".json")
 
 
 def _parse_packet_lines(text: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -346,14 +352,40 @@ def probe_audio_rate(source: Path) -> int:
     return int(text[0].strip())
 
 
-def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | None:
+def has_timestamp_discontinuity(source: Path, index: AudioIndex) -> bool:
+    result = limits.run_cmd(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=codec_name,sample_rate,time_base", "-of", "json", str(source)],
+        limits.PROBE_TIMEOUT_S, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    )
+    stream = json.loads(result.stdout)["streams"][0]
+    if stream["codec_name"] != "aac":
+        return False
+    rate = int(stream["sample_rate"])
+    time_base = Fraction(stream["time_base"])
+    # MP4 can stretch a packet's reported duration across a gap. AAC-LC still decodes 1024 samples.
+    steps = np.diff(index.pts) * time_base.numerator * rate
+    frame = FRAME * time_base.denominator
+    return bool(np.any((steps > 2 * frame) | (steps < 0)))
+
+
+def presentation_decoders(source: Path, index: AudioIndex, *, bound: bool) -> Iterator[str | None]:
+    if bound:
+        yield None
+    if has_timestamp_discontinuity(source, index):
+        yield TIMESTAMPED_PCM
+    elif not bound:
+        yield None
+
+
+def _reusable_presentation(dest: Path, meta: Path, source_sha: str, decode: str | None = None) -> dict | None:
     if not dest.is_file() or not meta.is_file():
         return None
     try:
         record = json.loads(meta.read_text())
     except (OSError, json.JSONDecodeError):
         return None
-    if record.get("source_sha256") != source_sha:
+    if record.get("source_sha256") != source_sha or record.get("decode") != decode:
         return None
     pcm_sha = record.get("pcm_sha256")
     if not isinstance(pcm_sha, str) or len(pcm_sha) != 64:
@@ -375,24 +407,27 @@ def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | No
     return record
 
 
-def presentation_decode_command(source: Path, dest: str) -> list[str]:
+def presentation_decode_command(source: Path, dest: str, decode: str | None = None) -> list[str]:
+    clock = ["-copyts"] if decode else []
+    # Hard compensation inserts silence and discards the leading samples of later, overlapping frames.
+    sync = ["-af", "aresample=async=1:min_comp=0.00002:min_hard_comp=0.00002:first_pts=0"] if decode else []
     return [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(source),
-        "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(SR), "-f", "f32le", dest,
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *clock, "-i", str(source),
+        "-map", "0:a:0", "-vn", *sync, "-ac", "2", "-ar", str(SR), "-f", "f32le", dest,
     ]
 
 
-def prepare_presentation(source: Path) -> dict:
+def prepare_presentation(source: Path, *, decode: str | None = None) -> dict:
     """One full-file decode. Sample i is presentation time i/SR. Not a request path.
 
     Editor-open reuses the PCM when its prep record is still bound to this source
     sha. POST /internal/sources/{videoId}/prepare at upload time is what should
     populate it; editor-open remains the fallback.
     """
-    dest = presentation_pcm_path(source)
-    meta = presentation_meta_path(source)
+    dest = presentation_pcm_path(source, decode)
+    meta = presentation_meta_path(source, decode)
     source_sha = _sha256(source)
-    reused = _reusable_presentation(dest, meta, source_sha)
+    reused = _reusable_presentation(dest, meta, source_sha, decode)
     if reused is not None:
         reused = dict(reused)
         reused["reused"] = True
@@ -400,36 +435,40 @@ def prepare_presentation(source: Path) -> dict:
     rate = probe_audio_rate(source)
     policy = audio_rate_policy(rate)
     started = time.perf_counter()
-    dest = presentation_pcm_path(source)
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if dest.exists():
-        dest.unlink()
-    result = subprocess.run(
-        presentation_decode_command(source, str(dest)),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
-    )
-    if result.returncode:
-        raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
-    private(dest)
-    nbytes = dest.stat().st_size
-    if nbytes % 8:
-        raise RuntimeError(f"presentation pcm length {nbytes} is not a stereo frame")
-    source_sha = _sha256(source)
-    _SHA.pop(str(dest), None)
-    record = {
-        "pcm": dest.name,
-        "pcm_sha256": _sha256(dest),
-        "prepare_ms": round((time.perf_counter() - started) * 1000, 3),
-        "input_rate": rate,
-        "resampled_from": None if policy == "native" else rate,
-        "samples": nbytes // 8,
-        "source": source.name,
-        "source_sha256": source_sha,
-        "audio_stream": _PRESENTATION_AUDIO_STREAM,
-    }
-    meta = presentation_meta_path(source)
-    meta.write_bytes((json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
-    private(meta)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        result = subprocess.run(
+            presentation_decode_command(source, str(tmp), decode),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
+        )
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
+        private(tmp)
+        nbytes = tmp.stat().st_size
+        if nbytes % 8:
+            raise RuntimeError(f"presentation pcm length {nbytes} is not a stereo frame")
+        record = {
+            "pcm": dest.name,
+            "pcm_sha256": _sha256_fresh(tmp),
+            "prepare_ms": round((time.perf_counter() - started) * 1000, 3),
+            "input_rate": rate,
+            "resampled_from": None if policy == "native" else rate,
+            "samples": nbytes // 8,
+            "source": source.name,
+            "source_sha256": source_sha,
+            "audio_stream": _PRESENTATION_AUDIO_STREAM,
+        }
+        if decode:
+            record["decode"] = decode
+        os.replace(tmp, dest)
+        key = str(dest)
+        _SHA.pop(key, None)
+        _PCM.pop(key, None)
+        _PCM_RECORD.pop(key, None)
+        atomic_write(meta, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
+    finally:
+        tmp.unlink(missing_ok=True)
     return record
 
 
@@ -445,9 +484,9 @@ def drop_source_cache(root: Path) -> None:
                 cache.pop(key, None)
 
 
-def load_presentation(source: Path) -> tuple[np.ndarray, dict]:
-    meta_path = presentation_meta_path(source)
-    dest = presentation_pcm_path(source)
+def load_presentation(source: Path, decode: str | None = None) -> tuple[np.ndarray, dict]:
+    meta_path = presentation_meta_path(source, decode)
+    dest = presentation_pcm_path(source, decode)
     key = str(dest)
     cached = _PCM.get(key)
     record = _PCM_RECORD.get(key)
@@ -457,7 +496,7 @@ def load_presentation(source: Path) -> tuple[np.ndarray, dict]:
         raise RuntimeError(f"presentation pcm missing for {source}; prepare it before serving")
     record = json.loads(meta_path.read_text())
     source_sha = _sha256(source)
-    if record.get("source_sha256") != source_sha:
+    if record.get("source_sha256") != source_sha or record.get("decode") != decode:
         raise RuntimeError(f"presentation pcm is not bound to {source}")
     if dest.stat().st_size != int(record["samples"]) * 8:
         raise RuntimeError(f"presentation pcm length does not match its record for {source}")
@@ -468,10 +507,10 @@ def load_presentation(source: Path) -> tuple[np.ndarray, dict]:
     return cached, record
 
 
-def _read_presentation(source: Path, lo: int, hi: int) -> np.ndarray:
+def _read_presentation(source: Path, lo: int, hi: int, decode: str | None = None) -> np.ndarray:
     if hi <= lo:
         return np.zeros((0, 2), np.float32)
-    pcm, _record = load_presentation(source)
+    pcm, _record = load_presentation(source, decode)
     short = hi - len(pcm)
     # Video can outlast audio by a few frames (cap-ol0.9): the gap plays as silence. More than that is a broken index.
     if lo < 0 or short > TAIL_SILENCE_MAX:
@@ -685,7 +724,9 @@ def _scale(pcm: np.ndarray, out_lo: int, start: int, ramp: np.ndarray) -> None:
     pcm[lo:hi] *= ramp[lo - at:hi - at]
 
 
-def assemble_cut(source: Path, timeline: Timeline, out_lo: int, out_hi: int) -> tuple[np.ndarray, list[dict]]:
+def assemble_cut(
+    source: Path, timeline: Timeline, out_lo: int, out_hi: int, *, decode: str | None = None,
+) -> tuple[np.ndarray, list[dict]]:
     """Cut PCM for output samples [out_lo, out_hi). Same placement the encoder uses."""
     if out_hi < out_lo:
         raise RuntimeError(f"cut window {out_lo}:{out_hi} is inverted")
@@ -712,7 +753,7 @@ def assemble_cut(source: Path, timeline: Timeline, out_lo: int, out_hi: int) -> 
                 f"range {slot.index} encoder input {src_lo}:{src_hi} left the frame span "
                 f"{slot.src_lo}:{slot.src_hi}"
             )
-        decoded = _read_presentation(source, src_lo, src_hi)
+        decoded = _read_presentation(source, src_lo, src_hi, decode)
         if adjust == 0:
             pcm[a - out_lo:b - out_lo] = decoded
         else:
@@ -733,14 +774,16 @@ def assemble_cut(source: Path, timeline: Timeline, out_lo: int, out_hi: int) -> 
     return pcm, rows
 
 
-def build_encoder_pcm(source: Path, timeline: Timeline, j0: int, j1: int) -> tuple[np.ndarray, list[dict]]:
+def build_encoder_pcm(
+    source: Path, timeline: Timeline, j0: int, j1: int, *, decode: str | None = None,
+) -> tuple[np.ndarray, list[dict]]:
     """Cut PCM for grid frames [j0, j1), plus 2048 samples of kept-neighbor roll."""
     win_lo = j0 * FRAME - PRE_ROLL
     win_hi = j1 * FRAME + POST_ROLL
     pcm = np.zeros((win_hi - win_lo, 2), np.float32)
     inner_lo = max(0, win_lo)
     inner_hi = min(timeline.samples, win_hi)
-    inner, rows = assemble_cut(source, timeline, inner_lo, inner_hi)
+    inner, rows = assemble_cut(source, timeline, inner_lo, inner_hi, decode=decode)
     pcm[inner_lo - win_lo:inner_hi - win_lo] = inner
     return pcm, rows
 

@@ -211,7 +211,7 @@ class FailureLoggingTests(unittest.TestCase):
 
     def test_revision_prepare_failure_logs_class_only(self) -> None:
         self.store.put_video(VideoRow(VIDEO, True, False, None))
-        self.store.put_revision(RevisionRow(REV, VIDEO, "intentlog1", SOURCE, 1, "CURRENT"))
+        self.store.put_revision(RevisionRow(REV, VIDEO, "intentlog1", SOURCE, 1, "PREPARING"))
         body = json.dumps(
             {
                 "keepRanges": [{"start": 0.0, "end": 1.0}],
@@ -259,7 +259,7 @@ class FailureLoggingTests(unittest.TestCase):
 
     def test_revision_prepare_join_timeout_logs_exact_reason(self) -> None:
         self.store.put_video(VideoRow(VIDEO, True, False, None))
-        self.store.put_revision(RevisionRow(REV, VIDEO, "intentlog1", SOURCE, 1, "CURRENT"))
+        self.store.put_revision(RevisionRow(REV, VIDEO, "intentlog1", SOURCE, 1, "PREPARING"))
         body = json.dumps(
             {"keepRanges": [{"start": 0.0, "end": 1.0}], "sourceId": SOURCE, "videoId": VIDEO}
         ).encode()
@@ -280,7 +280,7 @@ class FailureLoggingTests(unittest.TestCase):
 
     def test_revision_prepare_undecoded_logs_exact_reason(self) -> None:
         self.store.put_video(VideoRow(VIDEO, True, False, None))
-        self.store.put_revision(RevisionRow(REV, VIDEO, "intentlog1", SOURCE, 1, "CURRENT"))
+        self.store.put_revision(RevisionRow(REV, VIDEO, "intentlog1", SOURCE, 1, "PREPARING"))
         body = json.dumps(
             {"keepRanges": [{"start": 0.0, "end": 1.0}], "sourceId": SOURCE, "videoId": VIDEO}
         ).encode()
