@@ -122,18 +122,29 @@ def _snapshot(root: Path) -> dict:
 
 
 def _process_holds(proc: Path, inodes: set) -> bool:
-    # Raises ProcessLookupError/FileNotFoundError once the process has exited; PermissionError propagates.
-    for entry in (proc / "fd").iterdir():
+    # Raises ProcessLookupError/FileNotFoundError once the process has exited. Threads can have their own
+    # descriptor tables (CLOSE_RANGE_UNSHARE), so every task's table is read, not only the leader's.
+    tables = [proc / "fd"]
+    try:
+        tables += [task / "fd" for task in (proc / "task").iterdir()]
+    except FileNotFoundError:
+        pass
+    for table in tables:
         try:
-            info = entry.stat()
-        except FileNotFoundError:
+            entries = list(table.iterdir())
+        except (FileNotFoundError, ProcessLookupError):
             continue
-        if (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) in inodes:
-            return True
-    with (proc / "maps").open() as maps:
+        for entry in entries:
+            try:
+                info = entry.stat()
+            except FileNotFoundError:
+                continue
+            if (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) in inodes:
+                return True
+    with (proc / "maps").open("rb") as maps:
         for line in maps:
             _, _, _, dev, inode, *_ = line.split(maxsplit=5)
-            major, minor = dev.split(":")
+            major, minor = dev.split(b":")
             if (int(major, 16), int(minor, 16), int(inode)) in inodes:
                 return True
     return False
@@ -141,7 +152,7 @@ def _process_holds(proc: Path, inodes: set) -> bool:
 
 def _open_or_mapped(files: dict) -> bool:
     # Every process the origin can see (its own PID namespace in production), so media subprocesses that
-    # outlive a use() block still count. A process whose descriptors cannot be read counts as busy.
+    # outlive a use() block still count. A process that cannot be read counts as busy.
     inodes = {(os.major(dev), os.minor(dev), ino) for dev, ino, *_ in files.values()}
     for proc in Path("/proc").iterdir():
         if not proc.name.isdigit():
@@ -151,7 +162,7 @@ def _open_or_mapped(files: dict) -> bool:
                 return True
         except (FileNotFoundError, ProcessLookupError):
             continue
-        except PermissionError:
+        except Exception:
             return True
     with Path("/proc/locks").open() as locks:
         for line in locks:
@@ -783,6 +794,10 @@ class SourceCache:
             _sync(trash)
             for directory in {path.parent for path in paths.values()}:
                 _sync(directory)
+            # Second scan after detach: the paths are gone, so nothing can newly open them; a holder that slipped
+            # past the first scan (descriptor handoff, fork) is caught here and the detach is rolled back.
+            if _open_or_mapped(before | exports):
+                return "open-mapped-or-locked", 0
             try:
                 confirmed = eligible()
             except Exception:

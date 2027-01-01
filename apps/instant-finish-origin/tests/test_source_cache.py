@@ -297,7 +297,19 @@ class SourceCacheTests(unittest.TestCase):
         path = self.directory / "original.mp4"
         holders = {
             "open": "f = open(sys.argv[1], 'rb')",
-            "mapped": "import mmap; g = open(sys.argv[1], 'rb'); f = mmap.mmap(g.fileno(), 0, access=mmap.ACCESS_READ); g.close()",
+            "mapped": "import mmap; g = open(sys.argv[1], 'rb'); f = mmap.mmap(g.fileno(), 0, access=mmap.ACCESS_READ, trackfd=False); g.close()",
+            "thread-own-fd-table": (
+                "import ctypes, threading\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "held = threading.Event()\n"
+                "def hold():\n"
+                "    global f\n"
+                "    assert libc.syscall(436, 1 << 30, (1 << 30) + 1, 2) == 0\n"
+                "    f = open(sys.argv[1], 'rb')\n"
+                "    held.set()\n"
+                "    time.sleep(60)\n"
+                "threading.Thread(target=hold, daemon=True).start()\n"
+                "held.wait()"),
         }
         for kind, hold in holders.items():
             with self.subTest(kind):
@@ -312,6 +324,17 @@ class SourceCacheTests(unittest.TestCase):
                     child.kill()
                     child.wait()
                     child.stdout.close()
+
+    def test_holder_found_after_detach_rolls_back(self):
+        self.setup_cache()
+        inode = self.directory.stat().st_ino
+        scans = iter([False, True])
+        with patch.object(source_cache, "_open_or_mapped", side_effect=lambda _: next(scans)):
+            self.assertEqual(self.evict(), "open-mapped-or-locked")
+        self.assertEqual(self.directory.stat().st_ino, inode)
+        self.assertTrue((self.directory / "mezz.mp4").is_file())
+        work = self.app.cache / "source-cache-work"
+        self.assertEqual([p.name for p in work.iterdir()] if work.is_dir() else [], [])
 
     def test_abandoned_restore_temps_are_removed_only_when_no_restore_runs(self):
         cache = self.app.source_cache
