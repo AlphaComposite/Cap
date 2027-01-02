@@ -18,6 +18,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -491,6 +492,10 @@ class SourceCacheTests(unittest.TestCase):
         disk_sync = source_cache._sync
         delete_seen = []
         original = self.directory / "original.mp4"
+        decode = lib_audio.TIMESTAMPED_PCM
+        lib_audio.prepare_presentation(original, decode=decode, video_duration=Fraction(2))
+        timestamped = (lib_audio.presentation_pcm_path(original, decode),
+                       lib_audio.presentation_meta_path(original, decode))
         audio_index = lib_audio.index_path(original).read_bytes()
         records = {path: json.loads(path.read_text()) for path in (
             lib_audio.index_prep_path(original), lib_audio.presentation_meta_path(original),
@@ -521,6 +526,7 @@ class SourceCacheTests(unittest.TestCase):
         for name, data in self.files.items():
             self.assertEqual((self.directory / name).read_bytes(), data, name)
         self.assertEqual(lib_audio.presentation_pcm_path(self.directory / "original.mp4").read_bytes(), self.pcm)
+        self.assertFalse(any(path.exists() for path in timestamped))
         self.assertEqual(lib_audio.index_path(original).read_bytes(), audio_index)
         for path, record in records.items():
             self.assertEqual(json.loads(path.read_text()), record)

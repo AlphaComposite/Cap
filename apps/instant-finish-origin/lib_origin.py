@@ -46,6 +46,10 @@ class CacheIntegrityError(RuntimeError):
     pass
 
 
+class RevisionBindingMismatch(CacheIntegrityError):
+    pass
+
+
 class MezzanineRequired(RuntimeError):
     pass
 
@@ -168,7 +172,9 @@ def encoder_implementation_ids() -> dict:
     return _IMPL_IDS
 
 
-def encoder_identity(profile: Profile, segment_plan_version: int = SEGMENT_PLAN_VERSION) -> dict:
+def encoder_identity(
+    profile: Profile, segment_plan_version: int = SEGMENT_PLAN_VERSION, *, pcm_decode: str | None = None,
+) -> dict:
     from lib_vui import configured_tick_rate
 
     identity = {
@@ -184,11 +190,16 @@ def encoder_identity(profile: Profile, segment_plan_version: int = SEGMENT_PLAN_
     rate = configured_tick_rate()
     if rate is not None:
         identity["vui_tick_rate"] = rate
+    if pcm_decode is not None:
+        identity["audio"] = {**lib_audio.AUDIO_SPEC, "pcm_decode": pcm_decode}
     return identity
 
 
-def encoder_config_hash(profile: Profile, segment_plan_version: int = SEGMENT_PLAN_VERSION) -> str:
-    raw = json.dumps(encoder_identity(profile, segment_plan_version), sort_keys=True, separators=(",", ":")).encode()
+def encoder_config_hash(
+    profile: Profile, segment_plan_version: int = SEGMENT_PLAN_VERSION, *, pcm_decode: str | None = None,
+) -> str:
+    identity = encoder_identity(profile, segment_plan_version, pcm_decode=pcm_decode)
+    raw = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -1125,19 +1136,28 @@ class Origin:
         self.audio_index, _audio_prep = lib_audio.load_audio_index(self.audio_source)
         self.audio_sha256 = self.audio_index.source_sha256
         self.ranges = ranges
+        if expected_rev == "":
+            raise CacheIntegrityError("intent mismatch")
         choices: list[tuple[int, str | None, str]] = [(SEGMENT_PLAN_VERSION, None, "23")]
         if expected_rev is not None:
             choices.append((SEGMENT_PLAN_VERSION, "2", "23"))
             choices.extend((version, threads, "18") for version in (SEGMENT_PLAN_VERSION, 2) for threads in (None, "4"))
-        for version, threads, crf in choices:
+        video_end = max((tick + max(dur, 0) for tick, dur in zip(ticks, durs)), default=0)
+        video_duration = Fraction(video_end, self.profile.timescale)
+        decoders = lib_audio.presentation_decoders(self.audio_source, video_duration, bound=expected_rev is not None)
+        encodings = ((decode, *choice) for decode in decoders for choice in choices)
+        for decode, version, threads, crf in encodings:
             self.profile = Profile(self.profile.timescale, self.profile.width, self.profile.height, threads, crf)
             self.segment_plan_version = version
-            self.encoder_hash = encoder_config_hash(self.profile, version)
+            self.encoder_hash = encoder_config_hash(self.profile, version, pcm_decode=decode)
             self.rev = revision_content_hash(ranges, self.source_sha256, self.encoder_hash, version)
             if expected_rev is None or self.rev == expected_rev:
                 break
         else:
-            raise CacheIntegrityError("intent mismatch")
+            raise RevisionBindingMismatch("intent mismatch: revision binding does not match a supported encoder and audio policy")
+        self.pcm_decode = decode
+        if self.pcm_decode is not None:
+            lib_audio.prepare_presentation(self.audio_source, decode=self.pcm_decode, video_duration=video_duration)
         self.namespace = f"{self.mezz_sha256}/{self.audio_sha256}/{self.rev}/{self.encoder_hash}"
         self.segments = plan_segments(ranges, self.ticks, self.durs, self.profile.timescale, self._keyframes, self.segment_plan_version)
         self.timeline = lib_audio.plan_timeline(ranges, self.ticks, self.durs, self.profile.timescale)
@@ -1265,7 +1285,9 @@ class Origin:
             raise RemovedRangeError(f"segment {index} has no audio grid frames")
         phases: dict = {}
         started = time.perf_counter()
-        pcm, audio_rows = lib_audio.build_encoder_pcm(self.audio_source, self.timeline, j0, j1) if j1 > j0 else (None, [])
+        pcm, audio_rows = lib_audio.build_encoder_pcm(
+            self.audio_source, self.timeline, j0, j1, decode=self.pcm_decode,
+        ) if j1 > j0 else (None, [])
         tmp = self.cache / f".encode-{index}-{os.getpid()}-{threading.get_ident()}.mp4"
         leading = index == 0
         tail = 0

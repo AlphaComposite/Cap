@@ -73,10 +73,10 @@ class UncutDownloadTests(unittest.TestCase):
         windows = []
         commands = []
 
-        def assemble(source, timeline, lo, hi):
+        def assemble(source, timeline, lo, hi, *, decode=None):
             windows.append((lo, hi))
             self.assertLessEqual(hi - lo, lib_audio.SR)
-            return real_assemble(source, timeline, lo, hi)
+            return real_assemble(source, timeline, lo, hi, decode=decode)
 
         def spawn(cmd, **kwargs):
             commands.append(cmd)
@@ -207,9 +207,9 @@ class UncutDownloadTests(unittest.TestCase):
                         if reason == "cancel":
                             slot.cancel("cancelled")
 
-                    def assemble(source, timeline, lo, hi):
+                    def assemble(source, timeline, lo, hi, *, decode=None):
                         self.assertLessEqual(hi - lo, lib_audio.SR)
-                        result = real_assemble(source, timeline, lo, hi)
+                        result = real_assemble(source, timeline, lo, hi, decode=decode)
                         interrupt()
                         return result
 

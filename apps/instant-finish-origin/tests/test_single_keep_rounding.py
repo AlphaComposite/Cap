@@ -23,7 +23,7 @@ class SingleKeepRoundingTest(unittest.TestCase):
                 self.assertEqual(samples[-1], slot.src_hi - 1 - max(adjustment, 0))
                 # The same mapping used by the encoder must never read removed audio.
                 with patch.object(lib_audio, "_read_presentation",
-                                  side_effect=lambda _source, lo, hi: np.ones((hi - lo, 2), np.float32)):
+                                  side_effect=lambda _source, lo, hi, _decode: np.ones((hi - lo, 2), np.float32)):
                     pcm, rows = lib_audio.assemble_cut(Path("unused"), timeline, 0, slot.slot_hi)
                 lib_audio.assert_plan_kept(rows, timeline)
                 self.assertEqual(len(pcm), slot.slot_hi)

@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -236,7 +237,10 @@ def _encode_uncut_download(origin: lib_origin.Origin, slot: lib_origin.EncodeSlo
             _yield_to_playback(origin, slot, current)
             if time.monotonic() >= deadline:
                 raise limits.InputRejected("subprocess timeout")
-            pcm, _ = lib_audio.assemble_cut(origin.audio_source, origin.timeline, lo, min(lo + lib_audio.SR, origin.timeline.samples))
+            pcm, _ = lib_audio.assemble_cut(
+                origin.audio_source, origin.timeline, lo, min(lo + lib_audio.SR, origin.timeline.samples),
+                decode=origin.pcm_decode,
+            )
             stream.write(pcm.tobytes())
             del pcm
     _yield_to_playback(origin, slot, current)
@@ -967,6 +971,10 @@ class OriginApp:
         row = self.store.revision(revision_id)
         if row is None or row.video_id != video_id:
             return self._text(404, b"not found")
+        namespace = _namespace(self.cache, revision_id)
+        if not namespace and (row.state in {"CURRENT", "PUBLISHING", "SUPERSEDED", "EXPIRED"}
+                              or (row.state == "READY" and row.intent_id != "pendinghash")):
+            return self._json(409, {"error": "intent_mismatch"})
         requested_intent = body.get("intentId")
         if requested_intent and row.intent_id not in {requested_intent, "pendinghash"} and row.intent_id != requested_intent:
             return self._json(409, {"error": "intent_mismatch"})
@@ -993,7 +1001,9 @@ class OriginApp:
                     return self._text(499, b"superseded")
                 lib_origin.bind_encode_slot(None)
             try:
-                origin = self._origin_for(video_id, source_id, ranges, revision_id=revision_id if _namespace(self.cache, revision_id) else None)
+                origin = self._origin_for(
+                    video_id, source_id, ranges, revision_id=revision_id if _namespace(self.cache, revision_id) else None,
+                )
                 _write_namespace(self.cache, revision_id, origin.rev)
                 self._persist_ranges(revision_id, ranges)
                 init = origin.ensure_init()
@@ -1959,10 +1969,16 @@ def _namespace_path(cache: Path, revision_id: str) -> Path:
 
 
 def _write_namespace(cache: Path, revision_id: str, namespace: str) -> None:
-    existing = _namespace(cache, revision_id)
-    if existing and existing != namespace:
-        raise lib_origin.CacheIntegrityError("intent mismatch")
-    atomic_write(_namespace_path(cache, revision_id), namespace.encode(), sync=False)
+    path = _namespace_path(cache, revision_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent) as staged:
+        staged.write(namespace.encode())
+        staged.flush()
+        try:
+            os.link(staged.name, path)
+        except FileExistsError:
+            if _namespace(cache, revision_id) != namespace:
+                raise lib_origin.CacheIntegrityError("intent mismatch") from None
 
 
 def _namespace(cache: Path, revision_id: str) -> str:

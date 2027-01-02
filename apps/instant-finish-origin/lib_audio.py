@@ -15,18 +15,30 @@ import json
 import math
 import os
 import queue
+import re
+import selectors
 import subprocess
 import threading
 import time
+from collections.abc import Generator, Iterator
+from contextlib import closing
 from dataclasses import dataclass
+from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import limits
+from storage import atomic_write
 
 SR = 48000
 _PRESENTATION_AUDIO_STREAM = "0:a:0"
+_AUDIO_FRAME = re.compile(rb"\[Parsed_ashowinfo_\d+ @ [^\]]+\] n:\d+ pts:(\S+) .*? rate:(\d+) nb_samples:(\d+)")
 FRAME = 1024
+TIMESTAMPED_PCM = "packet-timestamps-v2"
+_MAX_TIMESTAMP_GAP_S = 8
+_STRICT_PCM_MAX_ALLOC = 64 * 1024 * 1024
+_STRICT_PCM_SLOT = threading.Lock()
 PRE_FRAMES = 2
 POST_FRAMES = 2
 PRE_ROLL = PRE_FRAMES * FRAME
@@ -75,6 +87,10 @@ class AudioRejected(RuntimeError):
     """Source audio is missing or its sample rate is not one we present at 48 kHz."""
 
 
+class AudioTimestampGapTooLarge(AudioRejected):
+    pass
+
+
 @dataclass(frozen=True)
 class AudioIndex:
     pts: np.ndarray
@@ -85,6 +101,16 @@ class AudioIndex:
 
     def presentation_origin(self, packet: int) -> int:
         return int(self.pts[packet])
+
+
+@dataclass(frozen=True)
+class AudioClock:
+    codec: str
+    rate: int
+    end_sample: int
+    gaps: int
+    overlaps: int
+    max_gap_samples: int
 
 
 @dataclass(frozen=True)
@@ -177,12 +203,14 @@ def index_prep_path(source: Path) -> Path:
     return source.with_suffix(source.suffix + ".aprep.json")
 
 
-def presentation_pcm_path(source: Path) -> Path:
-    return source.with_suffix(source.suffix + ".ppcm")
+def presentation_pcm_path(source: Path, decode: str | None = None) -> Path:
+    suffix = f".ppcm.{decode}" if decode else ".ppcm"
+    return source.with_suffix(source.suffix + suffix)
 
 
-def presentation_meta_path(source: Path) -> Path:
-    return source.with_suffix(source.suffix + ".ppcm.json")
+def presentation_meta_path(source: Path, decode: str | None = None) -> Path:
+    pcm = presentation_pcm_path(source, decode)
+    return pcm.with_suffix(pcm.suffix + ".json")
 
 
 def _parse_packet_lines(text: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -346,20 +374,122 @@ def probe_audio_rate(source: Path) -> int:
     return int(text[0].strip())
 
 
-def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | None:
+def probe_audio_clock(source: Path, video_duration: Fraction) -> AudioClock:
+    timeout = limits.timeout_for_duration(min(video_duration, limits.MAX_DURATION_S))
+    return _probe_audio_clock(source, _sha256(source), timeout)
+
+
+@lru_cache(maxsize=32)
+def _probe_audio_codec(source: Path, _source_sha: str) -> str:
+    stream = limits.run_cmd(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+         "-of", "csv=p=0", str(source)],
+        limits.PROBE_TIMEOUT_S, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    )
+    codecs = stream.stdout.split()
+    if not codecs:
+        raise AudioRejected(f"refusing source with no decodable audio stream: {source.name}")
+    return codecs[0].decode("ascii")
+
+
+def _decoded_audio_frames(source: Path, timeout: float) -> Generator[re.Match[bytes], None, None]:
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "info", "-nostats", "-nostdin", "-copyts", "-i", str(source),
+        "-map", _PRESENTATION_AUDIO_STREAM, "-vn", "-af", "asettb=1/sr,ashowinfo", "-f", "null", "-",
+    ]
+    pending = tail = b""
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as readable, subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            fd = process.stderr.fileno()
+            readable.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not readable.select(remaining):
+                    raise limits.InputRejected("subprocess timeout")
+                chunk = os.read(fd, 64 * 1024)
+                if not chunk:
+                    yield from _AUDIO_FRAME.finditer(pending)
+                    break
+                tail = (tail + chunk)[-2000:]
+                lines, _, pending = (pending + chunk).rpartition(b"\n")
+                pending = pending[-8192:]
+                yield from _AUDIO_FRAME.finditer(lines)
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise AudioRejected(tail.decode("utf-8", "replace"))
+        except subprocess.TimeoutExpired as exc:
+            raise limits.InputRejected("subprocess timeout") from exc
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+@lru_cache(maxsize=32)
+def _probe_audio_clock(source: Path, source_sha: str, timeout: float) -> AudioClock:
+    codec = _probe_audio_codec(source, source_sha)
+    rate = None
+    end = 0
+    previous_end = None
+    gaps = overlaps = max_gap = 0
+    with closing(_decoded_audio_frames(source, timeout)) as frames:
+        for frame in frames:
+            pts, input_rate, samples = frame.groups()
+            if pts == b"NOPTS":
+                raise AudioRejected(f"refusing decoded audio without presentation timestamps: {source.name}")
+            frame_rate = int(input_rate)
+            if rate is not None and rate != frame_rate:
+                raise AudioRejected(f"refusing decoded audio with a variable sample rate: {source.name}")
+            rate = frame_rate
+            start = int(pts)
+            if previous_end is None:
+                max_gap = max(0, start)
+            else:
+                delta = start - previous_end
+                gaps += delta >= FRAME
+                overlaps += delta < -FRAME
+                max_gap = max(max_gap, delta)
+            previous_end = start + int(samples)
+            end = max(end, previous_end)
+    if rate is None:
+        raise AudioRejected(f"refusing source with no decodable audio frames: {source.name}")
+    return AudioClock(codec, rate, math.ceil(Fraction(end * SR, rate)), gaps, overlaps, max_gap)
+
+
+def has_timestamp_discontinuity(source: Path, video_duration: Fraction) -> bool:
+    if _probe_audio_codec(source, _sha256(source)) != "aac":
+        return False
+    clock = probe_audio_clock(source, video_duration)
+    return bool(clock.gaps or clock.overlaps)
+
+
+def presentation_decoders(source: Path, video_duration: Fraction, *, bound: bool) -> Iterator[str | None]:
+    if bound:
+        yield None
+        yield TIMESTAMPED_PCM
+    else:
+        yield TIMESTAMPED_PCM if has_timestamp_discontinuity(source, video_duration) else None
+
+
+def _reusable_presentation(
+    dest: Path, meta: Path, source_sha: str, decode: str | None = None, *, max_samples: int | None = None,
+) -> dict | None:
     if not dest.is_file() or not meta.is_file():
         return None
     try:
         record = json.loads(meta.read_text())
     except (OSError, json.JSONDecodeError):
         return None
-    if record.get("source_sha256") != source_sha:
+    if record.get("source_sha256") != source_sha or record.get("decode") != decode:
         return None
     pcm_sha = record.get("pcm_sha256")
     if not isinstance(pcm_sha, str) or len(pcm_sha) != 64:
         return None
     samples = record.get("samples")
     if isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0:
+        return None
+    if max_samples is not None and (samples > max_samples or record.get("strict_decode") is not True):
         return None
     if dest.stat().st_size != samples * 8:
         return None
@@ -375,61 +505,115 @@ def _reusable_presentation(dest: Path, meta: Path, source_sha: str) -> dict | No
     return record
 
 
-def presentation_decode_command(source: Path, dest: str) -> list[str]:
+def presentation_decode_command(source: Path, dest: str, *, max_samples: int | None = None) -> list[str]:
+    clock = []
+    sync = []
+    if max_samples is not None:
+        clock = ["-xerror", "-copyts", "-max_alloc", str(_STRICT_PCM_MAX_ALLOC)]
+        # Bound timestamps before resampling can expand a gap, then bound the resampled PCM itself.
+        sync = [
+            "-af", f"atrim=end={max_samples / SR:.9f},"
+            f"aresample={SR}:async=1:min_comp=0.00002:min_hard_comp=0.00002:first_pts=0,"
+            f"atrim=end_sample={max_samples}",
+        ]
     return [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(source),
-        "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(SR), "-f", "f32le", dest,
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *clock, "-i", str(source),
+        "-map", "0:a:0", "-vn", *sync, "-ac", "2", "-ar", str(SR), "-f", "f32le", dest,
     ]
 
 
-def prepare_presentation(source: Path) -> dict:
+def _run_timestamped_pcm(command: list[str], timeout: float) -> subprocess.CompletedProcess:
+    deadline = time.monotonic() + timeout
+    if not _STRICT_PCM_SLOT.acquire(timeout=timeout):
+        raise limits.InputRejected("timeout waiting for a timestamped PCM decode slot")
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise limits.InputRejected("timeout waiting for a timestamped PCM decode slot")
+        return limits.run_cmd(command, remaining, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    finally:
+        _STRICT_PCM_SLOT.release()
+
+
+def prepare_presentation(
+    source: Path, *, decode: str | None = None, video_duration: Fraction | None = None,
+) -> dict:
     """One full-file decode. Sample i is presentation time i/SR. Not a request path.
 
     Editor-open reuses the PCM when its prep record is still bound to this source
     sha. POST /internal/sources/{videoId}/prepare at upload time is what should
     populate it; editor-open remains the fallback.
     """
-    dest = presentation_pcm_path(source)
-    meta = presentation_meta_path(source)
+    if decode is not None and decode != TIMESTAMPED_PCM:
+        raise ValueError(f"unsupported presentation PCM policy: {decode}")
+    dest = presentation_pcm_path(source, decode)
+    meta = presentation_meta_path(source, decode)
     source_sha = _sha256(source)
-    reused = _reusable_presentation(dest, meta, source_sha)
+    max_samples = None
+    if decode is not None:
+        if video_duration is None or video_duration <= 0:
+            raise ValueError("timestamped audio requires an admitted video duration")
+        admitted = min(video_duration, limits.MAX_DURATION_S)
+        max_samples = math.floor(admitted * SR) + TAIL_SILENCE_MAX
+        clock = probe_audio_clock(source, video_duration)
+        if clock.end_sample > max_samples:
+            raise AudioRejected("decoded audio exceeds the admitted video duration plus its tail allowance")
+        if clock.max_gap_samples > clock.rate * _MAX_TIMESTAMP_GAP_S:
+            raise AudioTimestampGapTooLarge(
+                f"decoded audio timestamp gap exceeds {_MAX_TIMESTAMP_GAP_S} seconds "
+                f"({clock.max_gap_samples / clock.rate:.3f} seconds)"
+            )
+        rate = clock.rate
+        timeout = limits.timeout_for_duration(admitted)
+    reused = _reusable_presentation(dest, meta, source_sha, decode, max_samples=max_samples)
     if reused is not None:
         reused = dict(reused)
         reused["reused"] = True
         return reused
-    rate = probe_audio_rate(source)
+    if max_samples is None:
+        rate = probe_audio_rate(source)
     policy = audio_rate_policy(rate)
     started = time.perf_counter()
-    dest = presentation_pcm_path(source)
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if dest.exists():
-        dest.unlink()
-    result = subprocess.run(
-        presentation_decode_command(source, str(dest)),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
-    )
-    if result.returncode:
-        raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
-    private(dest)
-    nbytes = dest.stat().st_size
-    if nbytes % 8:
-        raise RuntimeError(f"presentation pcm length {nbytes} is not a stereo frame")
-    source_sha = _sha256(source)
-    _SHA.pop(str(dest), None)
-    record = {
-        "pcm": dest.name,
-        "pcm_sha256": _sha256(dest),
-        "prepare_ms": round((time.perf_counter() - started) * 1000, 3),
-        "input_rate": rate,
-        "resampled_from": None if policy == "native" else rate,
-        "samples": nbytes // 8,
-        "source": source.name,
-        "source_sha256": source_sha,
-        "audio_stream": _PRESENTATION_AUDIO_STREAM,
-    }
-    meta = presentation_meta_path(source)
-    meta.write_bytes((json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
-    private(meta)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        command = presentation_decode_command(source, str(tmp), max_samples=max_samples)
+        if max_samples is None:
+            result = subprocess.run(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=limits.timeout_for_source(source),
+            )
+        else:
+            result = _run_timestamped_pcm(command, timeout)
+        if result.returncode or (max_samples is not None and result.stderr):
+            raise RuntimeError(result.stderr.decode("utf-8", "replace")[-2000:])
+        private(tmp)
+        nbytes = tmp.stat().st_size
+        if nbytes % 8:
+            raise RuntimeError(f"presentation pcm length {nbytes} is not a stereo frame")
+        if max_samples is not None and not 0 < nbytes <= max_samples * 8:
+            raise AudioRejected("timestamped PCM is empty or exceeds the admitted video duration plus its tail allowance")
+        record = {
+            "pcm": dest.name,
+            "pcm_sha256": _sha256_fresh(tmp),
+            "prepare_ms": round((time.perf_counter() - started) * 1000, 3),
+            "input_rate": rate,
+            "resampled_from": None if policy == "native" else rate,
+            "samples": nbytes // 8,
+            "source": source.name,
+            "source_sha256": source_sha,
+            "audio_stream": _PRESENTATION_AUDIO_STREAM,
+        }
+        if decode is not None:
+            record["decode"] = decode
+            record["strict_decode"] = True
+        os.replace(tmp, dest)
+        key = str(dest)
+        _SHA.pop(key, None)
+        _PCM.pop(key, None)
+        _PCM_RECORD.pop(key, None)
+        atomic_write(meta, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
+    finally:
+        tmp.unlink(missing_ok=True)
     return record
 
 
@@ -445,9 +629,9 @@ def drop_source_cache(root: Path) -> None:
                 cache.pop(key, None)
 
 
-def load_presentation(source: Path) -> tuple[np.ndarray, dict]:
-    meta_path = presentation_meta_path(source)
-    dest = presentation_pcm_path(source)
+def load_presentation(source: Path, decode: str | None = None) -> tuple[np.ndarray, dict]:
+    meta_path = presentation_meta_path(source, decode)
+    dest = presentation_pcm_path(source, decode)
     key = str(dest)
     cached = _PCM.get(key)
     record = _PCM_RECORD.get(key)
@@ -457,7 +641,7 @@ def load_presentation(source: Path) -> tuple[np.ndarray, dict]:
         raise RuntimeError(f"presentation pcm missing for {source}; prepare it before serving")
     record = json.loads(meta_path.read_text())
     source_sha = _sha256(source)
-    if record.get("source_sha256") != source_sha:
+    if record.get("source_sha256") != source_sha or record.get("decode") != decode:
         raise RuntimeError(f"presentation pcm is not bound to {source}")
     if dest.stat().st_size != int(record["samples"]) * 8:
         raise RuntimeError(f"presentation pcm length does not match its record for {source}")
@@ -468,10 +652,10 @@ def load_presentation(source: Path) -> tuple[np.ndarray, dict]:
     return cached, record
 
 
-def _read_presentation(source: Path, lo: int, hi: int) -> np.ndarray:
+def _read_presentation(source: Path, lo: int, hi: int, decode: str | None = None) -> np.ndarray:
     if hi <= lo:
         return np.zeros((0, 2), np.float32)
-    pcm, _record = load_presentation(source)
+    pcm, _record = load_presentation(source, decode)
     short = hi - len(pcm)
     # Video can outlast audio by a few frames (cap-ol0.9): the gap plays as silence. More than that is a broken index.
     if lo < 0 or short > TAIL_SILENCE_MAX:
@@ -685,7 +869,9 @@ def _scale(pcm: np.ndarray, out_lo: int, start: int, ramp: np.ndarray) -> None:
     pcm[lo:hi] *= ramp[lo - at:hi - at]
 
 
-def assemble_cut(source: Path, timeline: Timeline, out_lo: int, out_hi: int) -> tuple[np.ndarray, list[dict]]:
+def assemble_cut(
+    source: Path, timeline: Timeline, out_lo: int, out_hi: int, *, decode: str | None = None,
+) -> tuple[np.ndarray, list[dict]]:
     """Cut PCM for output samples [out_lo, out_hi). Same placement the encoder uses."""
     if out_hi < out_lo:
         raise RuntimeError(f"cut window {out_lo}:{out_hi} is inverted")
@@ -712,7 +898,7 @@ def assemble_cut(source: Path, timeline: Timeline, out_lo: int, out_hi: int) -> 
                 f"range {slot.index} encoder input {src_lo}:{src_hi} left the frame span "
                 f"{slot.src_lo}:{slot.src_hi}"
             )
-        decoded = _read_presentation(source, src_lo, src_hi)
+        decoded = _read_presentation(source, src_lo, src_hi, decode)
         if adjust == 0:
             pcm[a - out_lo:b - out_lo] = decoded
         else:
@@ -733,14 +919,16 @@ def assemble_cut(source: Path, timeline: Timeline, out_lo: int, out_hi: int) -> 
     return pcm, rows
 
 
-def build_encoder_pcm(source: Path, timeline: Timeline, j0: int, j1: int) -> tuple[np.ndarray, list[dict]]:
+def build_encoder_pcm(
+    source: Path, timeline: Timeline, j0: int, j1: int, *, decode: str | None = None,
+) -> tuple[np.ndarray, list[dict]]:
     """Cut PCM for grid frames [j0, j1), plus 2048 samples of kept-neighbor roll."""
     win_lo = j0 * FRAME - PRE_ROLL
     win_hi = j1 * FRAME + POST_ROLL
     pcm = np.zeros((win_hi - win_lo, 2), np.float32)
     inner_lo = max(0, win_lo)
     inner_hi = min(timeline.samples, win_hi)
-    inner, rows = assemble_cut(source, timeline, inner_lo, inner_hi)
+    inner, rows = assemble_cut(source, timeline, inner_lo, inner_hi, decode=decode)
     pcm[inner_lo - win_lo:inner_hi - win_lo] = inner
     return pcm, rows
 

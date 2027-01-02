@@ -722,10 +722,12 @@ class SourceCache:
         derived = {lib_audio.index_path(original_path), lib_audio.index_prep_path(original_path),
                    lib_audio.presentation_pcm_path(original_path), lib_audio.presentation_meta_path(original_path)}
         required = {root / name for name in members} | derived | {root, root / LAST_USE}
+        timestamped = {lib_audio.presentation_pcm_path(original_path, lib_audio.TIMESTAMPED_PCM),
+                       lib_audio.presentation_meta_path(original_path, lib_audio.TIMESTAMPED_PCM)}
         silent = root / f"silent-{sha[:32]}.m4a"
         if silent in before:
             return "silent-audio", 0
-        if before.keys() - (required | {root / RESTORED, root / FINGERPRINT}):
+        if before.keys() - (required | timestamped | {root / RESTORED, root / FINGERPRINT}):
             return "unknown-source-member", 0
         if not required.issubset(before):
             return "missing-source-member", 0
