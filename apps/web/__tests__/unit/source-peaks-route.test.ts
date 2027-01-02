@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { encodePeaksObject } from "@/lib/waveform-peaks";
@@ -8,7 +7,6 @@ import {
 } from "@/lib/waveform-peaks-access";
 
 const SHA = "ab".repeat(32);
-const SOURCE_KEY = "private/source/video-ready-01/original";
 const peaks = encodePeaksObject({
 	sourceSha256: SHA,
 	pairs: [{ min: -12, max: 12 }],
@@ -19,12 +17,11 @@ const mocks = vi.hoisted(() => ({
 	video: vi.fn(),
 	source: vi.fn(),
 	edits: vi.fn(async () => []),
-	intent: vi.fn<
-		() => Promise<Array<{ canonicalSpec: unknown; revisionId?: string }>>
-	>(async () => []),
+	intent: vi.fn<() => Promise<Array<{ canonicalSpec: unknown }>>>(
+		async () => [],
+	),
 	head: vi.fn(),
 	read: vi.fn(),
-	put: vi.fn(),
 	flagged: vi.fn(() => true),
 	generate: vi.fn(),
 }));
@@ -74,7 +71,6 @@ vi.mock("@/lib/instant-finish-flag", () => ({
 vi.mock("@/lib/waveform-peaks-store", () => ({
 	headPeaksObject: mocks.head,
 	readPeaksObject: mocks.read,
-	putPeaksObject: mocks.put,
 }));
 
 vi.mock("@/lib/revision-publication-origin", () => ({
@@ -155,13 +151,12 @@ describe("peaks owner route", () => {
 		mocks.source.mockReset();
 		mocks.head.mockReset();
 		mocks.read.mockReset();
-		mocks.put.mockReset();
 		mocks.flagged.mockReturnValue(true);
 		mocks.edits.mockResolvedValue([]);
 		mocks.intent.mockResolvedValue([]);
 		mocks.generate.mockReset();
 		mocks.video.mockResolvedValue([{ ownerId: "owner-1", duration: 0.01 }]);
-		mocks.source.mockResolvedValue([{ sha256: SHA, liveKey: SOURCE_KEY }]);
+		mocks.source.mockResolvedValue([{ sha256: SHA }]);
 		mocks.head.mockResolvedValue({ contentLength: peaks.byteLength });
 		mocks.read.mockResolvedValue(peaks);
 	});
@@ -270,69 +265,6 @@ describe("peaks owner route", () => {
 		expect(head.status).toBe(200);
 		expect(await head.text()).toBe("");
 		expect(mocks.generate).not.toHaveBeenCalled();
-	});
-
-	it("requires revision-bound peaks and caches them separately from source peaks", async () => {
-		const revisionId = "strict-revision";
-		const sourceKey = `private/peaks/video-ready-01/${SHA}`;
-		const revisionKey = `${sourceKey}/revision-pcm-v1/${revisionId}`;
-		const strictPeaks = encodePeaksObject({
-			sourceSha256: SHA,
-			pairs: [{ min: 0, max: 0 }],
-		});
-		const originBody = {
-			audio: "peaks",
-			sourceSha256: SHA,
-			peaks: Buffer.from(strictPeaks).toString("base64"),
-			peaksSha256: createHash("sha256").update(strictPeaks).digest("hex"),
-		};
-		mocks.user.mockResolvedValue({ id: "owner-1" });
-		mocks.intent.mockResolvedValue([{ canonicalSpec: null, revisionId }]);
-		mocks.read.mockImplementation(async (key) =>
-			key === sourceKey ? peaks : null,
-		);
-		mocks.generate
-			.mockResolvedValueOnce({ status: 200, body: originBody })
-			.mockResolvedValueOnce({
-				status: 200,
-				body: { ...originBody, revisionId },
-			});
-		const { GET, HEAD } = await import("@/app/api/media/peaks/route");
-		const query = `videoId=video-ready-01&revisionId=${revisionId}`;
-		expect((await GET(request("GET", query))).status).toBe(404);
-		expect(mocks.put).not.toHaveBeenCalled();
-		const aligned = await GET(request("GET", query));
-		expect(aligned.status).toBe(200);
-		expect(new Uint8Array(await aligned.arrayBuffer())).toEqual(strictPeaks);
-		expect(mocks.generate).toHaveBeenLastCalledWith({
-			videoId: "video-ready-01",
-			sourceKey: SOURCE_KEY,
-			sourceSha256: SHA,
-			sourceDuration: 0.01,
-			revisionId,
-		});
-		expect(mocks.put).toHaveBeenCalledWith(
-			"video-ready-01",
-			SHA,
-			Buffer.from(strictPeaks),
-			revisionId,
-		);
-		mocks.read.mockImplementation(async (key) =>
-			key === revisionKey ? strictPeaks : null,
-		);
-		const head = await HEAD(request("HEAD", query));
-		expect(head.status).toBe(200);
-		expect(await head.text()).toBe("");
-		expect(mocks.generate).toHaveBeenCalledTimes(2);
-		expect(mocks.read).toHaveBeenLastCalledWith(revisionKey);
-		expect(
-			(
-				await GET(
-					request("GET", "videoId=video-ready-01&revisionId=old-revision"),
-				)
-			).status,
-		).toBe(404);
-		expect(mocks.read).toHaveBeenCalledTimes(3);
 	});
 
 	it("denies a changed registered source on GET and HEAD without generating peaks", async () => {

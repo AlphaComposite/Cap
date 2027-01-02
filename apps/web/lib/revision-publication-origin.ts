@@ -480,7 +480,6 @@ export async function requestSourcePeaks(input: {
 	sourceKey: string;
 	sourceSha256: string;
 	sourceDuration?: number;
-	revisionId?: string;
 }): Promise<{ status: number; body: unknown; responseBytes: number }> {
 	const path = `/internal/sources/${input.videoId}/peaks`;
 	const payload: {
@@ -489,13 +488,11 @@ export async function requestSourcePeaks(input: {
 		sourceKey: string;
 		sourceSha256: string;
 		sourceDuration?: number;
-		revisionId?: string;
 	} = {
 		videoId: input.videoId,
 		sourceId: originSourceId(input.sourceKey),
 		sourceKey: input.sourceKey,
 		sourceSha256: input.sourceSha256,
-		revisionId: input.revisionId,
 	};
 	if (input.sourceDuration !== undefined) {
 		payload.sourceDuration = input.sourceDuration;

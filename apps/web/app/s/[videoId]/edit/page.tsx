@@ -220,7 +220,6 @@ export default async function EditVideoPage(props: {
 			playbackSrc={playback.playbackSrc}
 			usesOriginalSource={playback.usesOriginalSource}
 			sourceSha256={registeredSource?.sha256 ?? null}
-			waveformRevisionId={publishedIntent?.revisionId}
 			video={{
 				id: video.id,
 				name: video.name,

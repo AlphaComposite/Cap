@@ -702,11 +702,8 @@ export function EditorWaveformCanvas({
 	);
 }
 
-export function waveformFetchUrl(videoId: string, revisionId?: string): string {
-	const url = `/api/media/peaks?videoId=${encodeURIComponent(videoId)}`;
-	return revisionId
-		? `${url}&revisionId=${encodeURIComponent(revisionId)}`
-		: url;
+export function waveformFetchUrl(videoId: string): string {
+	return `/api/media/peaks?videoId=${encodeURIComponent(videoId)}`;
 }
 
 export function shouldResetWaveformFetch(input: {

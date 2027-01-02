@@ -67,12 +67,7 @@ class UncutDownloadTests(unittest.TestCase):
         self.assertFalse(list(self.origin.cache.glob(".download-*")))
 
     def test_uncut_copies_packets_and_exact_canonical_audio_without_segments(self) -> None:
-        self.assertEqual(self.origin.pcm_decode, lib_audio.TIMESTAMPED_PCM)
-        expected_pcm, _ = lib_audio.assemble_cut(
-            self.source, self.origin.timeline, 0, self.origin.timeline.samples, decode=self.origin.pcm_decode,
-        )
-        self.assertEqual(expected_pcm[:lib_audio.FRAME].tobytes(), bytes(lib_audio.FRAME * 8))
-        expected = expected_pcm.tobytes()
+        expected = lib_audio.render_cut_pcm(self.source, self.origin.timeline).tobytes()
         real_popen = subprocess.Popen
         real_assemble = lib_audio.assemble_cut
         windows = []
