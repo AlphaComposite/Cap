@@ -13,6 +13,7 @@ import { and, eq } from "drizzle-orm";
 import { type NextRequest, NextResponse } from "next/server";
 import { selectEditorBaselineSpec } from "@/lib/editor-baseline";
 import { isInstantFinishEnabledForOwner } from "@/lib/instant-finish-flag";
+import { requestSourcePeaks } from "@/lib/revision-publication-origin";
 import {
 	parseRenderedCanonicalSpec,
 	parseVideoEditSpec,
@@ -20,13 +21,15 @@ import {
 import {
 	authoritativePeaksDuration,
 	decodePeaksObject,
+	peaksObjectKey,
 	validatePeaksAgainstDuration,
 } from "@/lib/waveform-peaks";
+import { acceptOriginPeaksPayload } from "@/lib/waveform-peaks-accept";
 import {
 	authorizePeaksRead,
 	peaksReadHeaders,
 } from "@/lib/waveform-peaks-access";
-import { readPeaksObject } from "@/lib/waveform-peaks-store";
+import { putPeaksObject, readPeaksObject } from "@/lib/waveform-peaks-store";
 
 export const dynamic = "force-dynamic";
 
@@ -43,6 +46,36 @@ function parsedSpec(value: unknown) {
 		} catch {
 			return null;
 		}
+	}
+}
+
+async function loadRevisionPeaks(input: {
+	videoId: string;
+	sourceKey: string;
+	sourceSha256: string;
+	revisionId: string;
+	sourceDuration: number;
+}) {
+	try {
+		const response = await requestSourcePeaks(input);
+		if (response.status !== 200) return null;
+		const accepted = acceptOriginPeaksPayload({
+			body: response.body,
+			responseBytes: response.responseBytes,
+			expectedSha256: input.sourceSha256,
+			expectedRevisionId: input.revisionId,
+			sourceDuration: input.sourceDuration,
+		});
+		if (!accepted.ok) return null;
+		await putPeaksObject(
+			input.videoId,
+			input.sourceSha256,
+			accepted.bytes,
+			input.revisionId,
+		);
+		return accepted.bytes;
+	} catch {
+		return null;
 	}
 }
 
@@ -65,7 +98,7 @@ export async function readPeaks(request: NextRequest) {
 		.where(eq(videos.id, videoId));
 	const [source] = video
 		? await db()
-				.select({ sha256: sourceObject.sha256 })
+				.select({ sha256: sourceObject.sha256, liveKey: sourceObject.liveKey })
 				.from(sourceObject)
 				.where(eq(sourceObject.videoId, videoId))
 		: [];
@@ -87,7 +120,10 @@ export async function readPeaks(request: NextRequest) {
 		.where(eq(videoEdits.videoId, videoId));
 	const [published] = flagged
 		? await db()
-				.select({ canonicalSpec: editIntent.canonicalSpec })
+				.select({
+					canonicalSpec: editIntent.canonicalSpec,
+					revisionId: editRevision.revisionId,
+				})
 				.from(editIntent)
 				.innerJoin(
 					videoPublication,
@@ -105,6 +141,11 @@ export async function readPeaks(request: NextRequest) {
 				)
 				.where(eq(editIntent.videoId, videoId))
 		: [];
+	const requestedRevisionId = request.nextUrl.searchParams.get("revisionId");
+	const revisionId = published?.revisionId;
+	if (requestedRevisionId !== null && requestedRevisionId !== revisionId) {
+		return denied(404);
+	}
 	let sourceDuration = video?.duration ?? 0;
 	try {
 		const baseline = selectEditorBaselineSpec({
@@ -125,7 +166,20 @@ export async function readPeaks(request: NextRequest) {
 			sourceDuration: null,
 		});
 	}
-	const bytes = await readPeaksObject(access.key);
+	const key = revisionId
+		? peaksObjectKey(rawVideoId, access.sha256, revisionId)
+		: access.key;
+	if (!key) return denied(404);
+	let bytes = await readPeaksObject(key);
+	if (!bytes && revisionId && source?.liveKey && sourceDuration > 0) {
+		bytes = await loadRevisionPeaks({
+			videoId: rawVideoId,
+			sourceKey: source.liveKey,
+			sourceSha256: access.sha256,
+			revisionId,
+			sourceDuration,
+		});
+	}
 	if (!bytes) return denied(404);
 	const decoded = decodePeaksObject(bytes, access.sha256);
 	if (

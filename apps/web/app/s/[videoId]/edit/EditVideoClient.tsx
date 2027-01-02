@@ -691,6 +691,7 @@ export function EditVideoClient({
 	playbackSrc,
 	usesOriginalSource,
 	sourceSha256 = null,
+	waveformRevisionId,
 }: {
 	video: EditableVideo;
 	chapters: { title: string; start: number }[];
@@ -700,6 +701,7 @@ export function EditVideoClient({
 	playbackSrc: string;
 	usesOriginalSource: boolean;
 	sourceSha256?: string | null;
+	waveformRevisionId?: string;
 }) {
 	const router = useRouter();
 	const [isPreparingTranscript, setIsPreparingTranscript] = useState(false);
@@ -785,11 +787,14 @@ export function EditVideoClient({
 		setWaveformNoAudio(false);
 		const load = async (failure: number) => {
 			try {
-				const response = await fetch(waveformFetchUrl(video.id), {
-					signal: controller.signal,
-					cache: "no-store",
-					credentials: "same-origin",
-				});
+				const response = await fetch(
+					waveformFetchUrl(video.id, waveformRevisionId),
+					{
+						signal: controller.signal,
+						cache: "no-store",
+						credentials: "same-origin",
+					},
+				);
 				if (cancelled) return;
 				if (response.status === 404) {
 					const delay = nextWaveformRetryMs(failure);
@@ -817,7 +822,7 @@ export function EditVideoClient({
 			controller.abort();
 			window.clearTimeout(timer);
 		};
-	}, [sourceSha256, video.id]);
+	}, [sourceSha256, video.id, waveformRevisionId]);
 	const [instantFinish, setInstantFinish] = useState<
 		| {
 				enabled: boolean;

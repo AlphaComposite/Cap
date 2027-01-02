@@ -15,6 +15,7 @@ export const PEAKS_MAX_OBJECT_BYTES =
 	PEAKS_HEADER_BYTES + PEAKS_MAX_PAIR_COUNT * 2;
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const REVISION_ID = /^[A-Za-z0-9_-]{8,128}$/;
 const SHA64 = /^[a-f0-9]{64}$/;
 
 export type PeakPair = { min: number; max: number };
@@ -57,10 +58,14 @@ export function pairIndexForSourceTime(sourceTime: number): number {
 export function peaksObjectKey(
 	videoId: string,
 	sourceSha256: string,
+	revisionId?: string,
 ): string | null {
 	if (!VIDEO_ID.test(videoId) || !SHA64.test(sourceSha256)) return null;
 	if (videoId.includes("/") || sourceSha256.includes("/")) return null;
-	return `private/peaks/${videoId}/${sourceSha256}`;
+	const sourceKey = `private/peaks/${videoId}/${sourceSha256}`;
+	if (revisionId === undefined) return sourceKey;
+	if (!REVISION_ID.test(revisionId)) return null;
+	return `${sourceKey}/revision-pcm-v1/${revisionId}`;
 }
 
 export function encodePeaksObject(input: {

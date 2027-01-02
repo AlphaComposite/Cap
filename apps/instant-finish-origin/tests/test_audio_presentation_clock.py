@@ -1,10 +1,13 @@
+import base64
 import json
+import os
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from fractions import Fraction
 from pathlib import Path
 from threading import Event
@@ -16,7 +19,7 @@ import lib_audio
 import lib_origin
 import mezzanine
 import server
-from publication import MemoryPublication, RevisionRow
+from publication import MemoryPublication, PublicationRow, RevisionRow, SourceRow
 from storage import LocalObjectStore
 
 
@@ -69,6 +72,130 @@ class AudioPresentationClock(unittest.TestCase):
         self.assertFalse(pcm.exists())
         self.assertFalse(meta.exists())
         self.assertEqual(list(self.root.glob(f".{pcm.name}.*.tmp")), [])
+
+    def test_repeated_single_aac_frame_holes_select_timestamped_pcm(self) -> None:
+        self.fixture(3, r"aselect=not(eq(mod(n\,9)\,4))")
+        with closing(lib_audio._decoded_audio_frames(self.source, 30)) as matches:
+            frames = [tuple(map(int, frame.groups())) for frame in matches]
+        holes = [current[0] - previous[0] - previous[2] for previous, current in zip(frames, frames[1:])]
+        self.assertGreater(holes.count(1024), 10)
+        self.assertEqual(set(holes), {0, 1024})
+        origin = self.prepare_origin(3)
+        legacy = lib_origin.Origin(
+            self.mezz, self.source, origin.cache_root, origin.ranges, origin.source_sha256,
+            expected_rev=lib_origin.revision_content_hash(
+                origin.ranges, origin.source_sha256, lib_origin.encoder_config_hash(origin.profile),
+            ),
+        )
+        self.assertIsNone(legacy.pcm_decode)
+        self.assertEqual(origin.pcm_decode, lib_audio.TIMESTAMPED_PCM)
+        strict, _ = lib_audio.load_presentation(self.source, origin.pcm_decode)
+        flat, _ = lib_audio.load_presentation(self.source, legacy.pcm_decode)
+        self.assertGreater(len(strict) - len(flat), 10 * 1024)
+        start = next(frame[0] + frame[2] for frame, gap in zip(frames, holes) if gap)
+        self.assertEqual(float(np.max(np.abs(strict[start + 32:start + 992]))), 0)
+        self.assertGreater(float(np.max(np.abs(flat[start + 32:start + 992]))), 0.1)
+
+    def test_late_continuous_aac_preserves_leading_silence(self) -> None:
+        self.fixture(3, "asetpts=PTS+0.75/TB")
+        clock = lib_audio.probe_audio_clock(self.source, Fraction(3))
+        self.assertEqual((clock.gaps, clock.overlaps), (0, 0))
+        self.assertGreater(clock.max_gap_samples, 34_000)
+        origin = self.prepare_origin(3)
+        legacy, _ = lib_audio.load_presentation(self.source)
+        self.assertGreater(float(np.max(np.abs(legacy[:4800]))), 0.1)
+        self.assertEqual(origin.pcm_decode, lib_audio.TIMESTAMPED_PCM)
+        strict, _ = lib_audio.load_presentation(self.source, origin.pcm_decode)
+        self.assertEqual(float(np.max(np.abs(strict[:34_000]))), 0)
+        self.assertGreater(float(np.max(np.abs(strict[36_000:40_800]))), 0.1)
+
+    def test_automatic_selection_rejects_an_oversized_leading_hole(self) -> None:
+        self.fixture(5, "atrim=end=0.8,asetpts=PTS+9/TB")
+        with self.assertRaisesRegex(lib_audio.AudioTimestampGapTooLarge, "timestamp gap.*8 seconds"):
+            self.prepare_origin(5)
+        self.assert_no_timestamped_pcm()
+
+    def test_revision_peaks_preserve_the_bound_pcm_timeline(self) -> None:
+        self.fixture(4, r"aselect=not(between(t\,1\,2.2))")
+        origin = self.prepare_origin(4)
+        legacy_hash = lib_origin.revision_content_hash(
+            origin.ranges, origin.source_sha256, lib_origin.encoder_config_hash(origin.profile),
+        )
+        store = MemoryPublication()
+        app = server.OriginApp(store, LocalObjectStore(self.root / "objects"), origin.cache_root, b"g" * 32, b"s" * 32)
+        video = "audio-video"
+        key = f"private/source/{video}/original"
+        store.put_source(SourceRow(video, key, origin.source_sha256, "LIVE"))
+        body = {"sourceId": "audio-source", "sourceKey": key, "sourceSha256": origin.source_sha256, "sourceDuration": 4}
+
+        def peaks(revision_id=None):
+            payload = body if revision_id is None else {**body, "revisionId": revision_id}
+            status, raw, *_ = app._prepare_peaks(video, {"_body": json.dumps(payload)})
+            self.assertEqual(status, 200, raw)
+            response = json.loads(raw)
+            self.assertEqual(response.get("revisionId"), revision_id)
+            return base64.b64decode(response["peaks"])
+
+        with (
+            mock.patch.object(app, "_source_files", return_value=(self.mezz, self.source, origin.source_sha256)),
+            mock.patch.object(app, "_materialize_original", return_value=self.source),
+        ):
+            legacy_peaks = peaks()
+            for generation, (revision_id, content_hash) in enumerate(
+                (("legacy-audio", legacy_hash), ("strict-audio", origin.rev)), 1,
+            ):
+                store.put_revision(RevisionRow(revision_id, video, "intent", "audio-source", generation, "CURRENT"))
+                store.put_publication(PublicationRow(video, revision_id, generation, generation, 1, generation))
+                app._persist_ranges(revision_id, origin.ranges)
+                server._write_namespace(app.cache, revision_id, content_hash)
+                bound = peaks(revision_id)
+                if content_hash == legacy_hash:
+                    self.assertEqual(bound, legacy_peaks)
+                else:
+                    middle = 64 + 150 * 2
+                    self.assertNotEqual(legacy_peaks[middle:middle + 2], b"\0\0")
+                    self.assertEqual(bound[middle:middle + 2], b"\0\0")
+                    self.assertNotEqual(bound[64 + 235 * 2:64 + 236 * 2], b"\0\0")
+            missing = {**body, "revisionId": "missing-audio"}
+            self.assertEqual(app._prepare_peaks(video, {"_body": json.dumps(missing)})[0], 404)
+
+    def test_strict_pcm_reuse_does_not_decode_a_source_bound_clock_again(self) -> None:
+        self.fixture(7, r"aselect=not(between(t\,1\,2.2))")
+        decode = lib_audio.TIMESTAMPED_PCM
+        prepared = lib_audio.prepare_presentation(self.source, decode=decode, video_duration=Fraction(7))
+        lib_audio._probe_audio_clock.cache_clear()
+        with mock.patch.object(lib_audio, "_decoded_audio_frames", side_effect=AssertionError("clock scan")):
+            reused = lib_audio.prepare_presentation(self.source, decode=decode, video_duration=Fraction(6))
+            self.assertTrue(reused["reused"])
+            self.assertEqual(reused["pcm_sha256"], prepared["pcm_sha256"])
+            with self.assertRaisesRegex(lib_audio.AudioRejected, "exceeds.*video.*tail"):
+                lib_audio.prepare_presentation(self.source, decode=decode, video_duration=Fraction(1, 2))
+
+    def test_strict_pcm_clock_receipt_is_backfilled_and_bound_to_source_bytes(self) -> None:
+        self.fixture(4, r"aselect=not(between(t\,1\,2.2))")
+        original = self.source.read_bytes()
+        self.source.write_bytes(original + b"\0\0\0\x09freeA")
+        decode = lib_audio.TIMESTAMPED_PCM
+        prepared = lib_audio.prepare_presentation(self.source, decode=decode, video_duration=Fraction(4))
+        meta = lib_audio.presentation_meta_path(self.source, decode)
+        record = json.loads(meta.read_text())
+        del record["decoded_clock"]
+        meta.write_text(json.dumps(record))
+        lib_audio._probe_audio_clock.cache_clear()
+        with mock.patch.object(lib_audio, "_decoded_audio_frames", wraps=lib_audio._decoded_audio_frames) as scans:
+            reused = lib_audio.prepare_presentation(self.source, decode=decode, video_duration=Fraction(4))
+            scans.assert_called_once()
+        self.assertTrue(reused["reused"])
+        self.assertEqual(json.loads(meta.read_text()), prepared)
+
+        before = self.source.stat()
+        self.source.write_bytes(original + b"\0\0\0\x09freeB")
+        os.utime(self.source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with mock.patch.object(lib_audio, "_decoded_audio_frames", wraps=lib_audio._decoded_audio_frames) as scans:
+            rebuilt = lib_audio.prepare_presentation(self.source, decode=decode, video_duration=Fraction(4))
+            scans.assert_called_once()
+        self.assertNotEqual(rebuilt["source_sha256"], prepared["source_sha256"])
+        self.assertEqual(rebuilt["pcm_sha256"], prepared["pcm_sha256"])
 
     def test_edit_list_preroll_keeps_legacy_hashes_and_pcm(self) -> None:
         self.fixture(4)

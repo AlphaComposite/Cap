@@ -30,10 +30,10 @@ function client() {
 
 function admitted(key: string): boolean {
 	const parts = key.split("/");
-	if (parts.length !== 4 || parts[0] !== "private" || parts[1] !== "peaks") {
+	if (parts[0] !== "private" || parts[1] !== "peaks") {
 		return false;
 	}
-	return peaksObjectKey(parts[2] ?? "", parts[3] ?? "") === key;
+	return peaksObjectKey(parts[2] ?? "", parts[3] ?? "", parts[5]) === key;
 }
 
 export async function headPeaksObject(
@@ -81,8 +81,9 @@ export async function putPeaksObject(
 	videoId: string,
 	sourceSha256: string,
 	bytes: Uint8Array,
+	revisionId?: string,
 ): Promise<void> {
-	const key = peaksObjectKey(videoId, sourceSha256);
+	const key = peaksObjectKey(videoId, sourceSha256, revisionId);
 	if (!key || bytes.byteLength > PEAKS_MAX_OBJECT_BYTES) {
 		throw new Error("peaks object refused");
 	}

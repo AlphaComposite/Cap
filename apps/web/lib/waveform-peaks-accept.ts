@@ -21,6 +21,7 @@ export function classifyPeaksProducerStatus(input: {
 export function acceptOriginPeaksPayload(input: {
 	body: unknown;
 	expectedSha256: string;
+	expectedRevisionId?: string;
 	sourceDuration: number | null;
 	responseBytes?: number;
 }):
@@ -38,6 +39,9 @@ export function acceptOriginPeaksPayload(input: {
 	}
 	if (record.sourceSha256 !== input.expectedSha256) {
 		return { ok: false, reason: "sha" };
+	}
+	if (record.revisionId !== input.expectedRevisionId) {
+		return { ok: false, reason: "revision" };
 	}
 	if (
 		typeof record.peaks !== "string" ||

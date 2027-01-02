@@ -36,6 +36,8 @@ _PRESENTATION_AUDIO_STREAM = "0:a:0"
 _AUDIO_FRAME = re.compile(rb"\[Parsed_ashowinfo_\d+ @ [^\]]+\] n:\d+ pts:(\S+) .*? rate:(\d+) nb_samples:(\d+)")
 FRAME = 1024
 TIMESTAMPED_PCM = "packet-timestamps-v2"
+_AUDIO_START_TOLERANCE_MS = 1
+_CLOCK_RECEIPT_VERSION = 1
 _MAX_TIMESTAMP_GAP_S = 8
 _STRICT_PCM_MAX_ALLOC = 64 * 1024 * 1024
 _STRICT_PCM_SLOT = threading.Lock()
@@ -107,6 +109,7 @@ class AudioIndex:
 class AudioClock:
     codec: str
     rate: int
+    start_sample: int
     end_sample: int
     gaps: int
     overlaps: int
@@ -154,7 +157,7 @@ def private(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
-_SHA: dict[str, str] = {}
+_SHA: dict[str, tuple[tuple[int, int, int, int, int], str]] = {}
 
 
 def clear_sha_cache() -> None:
@@ -168,11 +171,13 @@ def clear_presentation_cache() -> None:
 
 def _sha256(path: Path) -> str:
     key = str(path)
+    stat = path.stat()
+    identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     found = _SHA.get(key)
-    if found is not None:
-        return found
+    if found is not None and found[0] == identity:
+        return found[1]
     found = _sha256_fresh(path)
-    _SHA[key] = found
+    _SHA[key] = (identity, found)
     return found
 
 
@@ -430,7 +435,7 @@ def _decoded_audio_frames(source: Path, timeout: float) -> Generator[re.Match[by
 def _probe_audio_clock(source: Path, source_sha: str, timeout: float) -> AudioClock:
     codec = _probe_audio_codec(source, source_sha)
     rate = None
-    end = 0
+    first = end = 0
     previous_end = None
     gaps = overlaps = max_gap = 0
     with closing(_decoded_audio_frames(source, timeout)) as frames:
@@ -444,24 +449,26 @@ def _probe_audio_clock(source: Path, source_sha: str, timeout: float) -> AudioCl
             rate = frame_rate
             start = int(pts)
             if previous_end is None:
+                first = start
                 max_gap = max(0, start)
             else:
                 delta = start - previous_end
-                gaps += delta > FRAME
+                gaps += delta >= FRAME
                 overlaps += delta < -FRAME
                 max_gap = max(max_gap, delta)
             previous_end = start + int(samples)
             end = max(end, previous_end)
     if rate is None:
         raise AudioRejected(f"refusing source with no decodable audio frames: {source.name}")
-    return AudioClock(codec, rate, math.ceil(Fraction(end * SR, rate)), gaps, overlaps, max_gap)
+    return AudioClock(codec, rate, first, math.ceil(Fraction(end * SR, rate)), gaps, overlaps, max_gap)
 
 
 def has_timestamp_discontinuity(source: Path, video_duration: Fraction) -> bool:
     if _probe_audio_codec(source, _sha256(source)) != "aac":
         return False
     clock = probe_audio_clock(source, video_duration)
-    return bool(clock.gaps or clock.overlaps)
+    starts_late = clock.start_sample * 1000 > clock.rate * _AUDIO_START_TOLERANCE_MS
+    return bool(clock.gaps or clock.overlaps or starts_late)
 
 
 def presentation_decoders(source: Path, video_duration: Fraction, *, bound: bool) -> Iterator[str | None]:
@@ -473,7 +480,7 @@ def presentation_decoders(source: Path, video_duration: Fraction, *, bound: bool
 
 
 def _reusable_presentation(
-    dest: Path, meta: Path, source_sha: str, decode: str | None = None, *, max_samples: int | None = None,
+    dest: Path, meta: Path, source_sha: str, decode: str | None = None,
 ) -> dict | None:
     if not dest.is_file() or not meta.is_file():
         return None
@@ -481,7 +488,7 @@ def _reusable_presentation(
         record = json.loads(meta.read_text())
     except (OSError, json.JSONDecodeError):
         return None
-    if record.get("source_sha256") != source_sha or record.get("decode") != decode:
+    if not isinstance(record, dict) or record.get("source_sha256") != source_sha or record.get("decode") != decode:
         return None
     pcm_sha = record.get("pcm_sha256")
     if not isinstance(pcm_sha, str) or len(pcm_sha) != 64:
@@ -489,7 +496,7 @@ def _reusable_presentation(
     samples = record.get("samples")
     if isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0:
         return None
-    if max_samples is not None and (samples > max_samples or record.get("strict_decode") is not True):
+    if decode is not None and record.get("strict_decode") is not True:
         return None
     if dest.stat().st_size != samples * 8:
         return None
@@ -503,6 +510,18 @@ def _reusable_presentation(
     if _sha256_fresh(dest) != pcm_sha:
         return None
     return record
+
+
+def _validated_clock_receipt(record: dict | None) -> dict | None:
+    receipt = record.get("decoded_clock") if record is not None else None
+    if (
+        isinstance(receipt, dict)
+        and type(receipt.get("version")) is int
+        and receipt["version"] == _CLOCK_RECEIPT_VERSION
+        and all(type(receipt.get(key)) is int and receipt[key] >= 0 for key in ("end_sample", "max_gap_samples"))
+    ):
+        return receipt
+    return None
 
 
 def presentation_decode_command(source: Path, dest: str, *, max_samples: int | None = None) -> list[str]:
@@ -555,17 +574,37 @@ def prepare_presentation(
             raise ValueError("timestamped audio requires an admitted video duration")
         admitted = min(video_duration, limits.MAX_DURATION_S)
         max_samples = math.floor(admitted * SR) + TAIL_SILENCE_MAX
-        clock = probe_audio_clock(source, video_duration)
-        if clock.end_sample > max_samples:
+    reused = _reusable_presentation(dest, meta, source_sha, decode)
+    if max_samples is not None:
+        clock_receipt = _validated_clock_receipt(reused)
+        if clock_receipt is None:
+            clock = probe_audio_clock(source, video_duration)
+            rate = clock.rate
+            clock_receipt = {
+                "version": _CLOCK_RECEIPT_VERSION,
+                "end_sample": clock.end_sample,
+                "max_gap_samples": clock.max_gap_samples,
+            }
+            if reused is not None and reused["input_rate"] != rate:
+                reused = None
+        else:
+            rate = reused["input_rate"]
+        if clock_receipt["end_sample"] > max_samples:
             raise AudioRejected("decoded audio exceeds the admitted video duration plus its tail allowance")
-        if clock.max_gap_samples > clock.rate * _MAX_TIMESTAMP_GAP_S:
+        gap = clock_receipt["max_gap_samples"]
+        if gap > rate * _MAX_TIMESTAMP_GAP_S:
             raise AudioTimestampGapTooLarge(
                 f"decoded audio timestamp gap exceeds {_MAX_TIMESTAMP_GAP_S} seconds "
-                f"({clock.max_gap_samples / clock.rate:.3f} seconds)"
+                f"({gap / rate:.3f} seconds)"
             )
-        rate = clock.rate
+        if _sha256(source) != source_sha:
+            raise AudioRejected("source changed while validating its decoded audio clock")
+        if reused is not None and reused["samples"] > max_samples:
+            reused = None
+        if reused is not None and reused.get("decoded_clock") != clock_receipt:
+            reused["decoded_clock"] = clock_receipt
+            atomic_write(meta, (json.dumps(reused, indent=2, sort_keys=True) + "\n").encode())
         timeout = limits.timeout_for_duration(admitted)
-    reused = _reusable_presentation(dest, meta, source_sha, decode, max_samples=max_samples)
     if reused is not None:
         reused = dict(reused)
         reused["reused"] = True
@@ -604,8 +643,11 @@ def prepare_presentation(
             "audio_stream": _PRESENTATION_AUDIO_STREAM,
         }
         if decode is not None:
+            if _sha256(source) != source_sha:
+                raise AudioRejected("source changed while preparing timestamped PCM")
             record["decode"] = decode
             record["strict_decode"] = True
+            record["decoded_clock"] = clock_receipt
         os.replace(tmp, dest)
         key = str(dest)
         _SHA.pop(key, None)
@@ -1658,6 +1700,7 @@ def reduce_presentation_peaks(
     *,
     chunk_frames: int = PEAKS_CHUNK_FRAMES,
     source_duration: float | None = None,
+    decode: str | None = None,
 ) -> bytes:
     _require_peaks_sha(source_sha256)
     if (
@@ -1671,8 +1714,8 @@ def reduce_presentation_peaks(
     window_samples = None
     if source_duration is not None:
         window_samples = peaks_window_samples(peaks_source_window(source_duration))
-    dest = presentation_pcm_path(source)
-    if _reusable_presentation(dest, presentation_meta_path(source), source_sha256) is None:
+    dest = presentation_pcm_path(source, decode)
+    if _reusable_presentation(dest, presentation_meta_path(source, decode), source_sha256, decode) is None:
         raise RuntimeError(f"presentation pcm is not bound to {source.name}")
     if not dest.is_file():
         raise RuntimeError(f"presentation pcm missing for {source.name}")

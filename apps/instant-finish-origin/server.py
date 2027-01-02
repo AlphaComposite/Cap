@@ -723,6 +723,7 @@ class OriginApp:
             source_id = str(body["sourceId"])
             key = str(body["sourceKey"])
             expected = str(body["sourceSha256"])
+            revision_id = body.get("revisionId")
             source_duration = _peaks_source_duration(body)
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             return self._text(400, b"bad request")
@@ -738,6 +739,10 @@ class OriginApp:
         row = self.store.source(video_id)
         if row is None or row.sha256 != expected:
             return self._json(409, {"error": "source_key_mismatch"})
+        if revision_id is not None:
+            if not isinstance(revision_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", revision_id):
+                return self._text(400, b"bad request")
+            return self._revision_peaks(video_id, revision_id, key, expected, source_duration)
         cache_id = cache_source_id(source_id)
         with self.source_cache.use(video_id, cache_id, key=key, sha=expected) as root:
             if (root / RESTORED).is_file():
@@ -748,6 +753,40 @@ class OriginApp:
             finally:
                 self.source_cache.touch_source(root)
 
+    def _revision_peaks(
+        self, video_id: str, revision_id: str, key: str, expected: str, source_duration: float | None,
+    ) -> tuple[int, bytes, str, dict[str, str]]:
+        revision = self.store.revision(revision_id)
+        publication = self.store.publication(video_id)
+        if (
+            revision is None or revision.video_id != video_id or revision.state not in {"CURRENT", "READY"}
+            or publication is None or publication.current_revision_id != revision_id
+            or publication.current_generation != revision.generation
+        ):
+            return self._text(404, b"not found")
+        try:
+            bound = _namespace(self.cache, revision_id)
+            if not bound:
+                return self._text(404, b"not found")
+            ranges = json.loads((self.cache / "revisions" / revision_id / "ranges.json").read_text())
+            cache_id = self._cache_id(video_id, revision.source_id)
+            with self.source_cache.use(video_id, cache_id, key=key, sha=expected), self._source_prepare_lock(cache_id):
+                origin = self._origin_for(video_id, revision.source_id, ranges, expected, key, revision_id)
+                if origin.rev != bound:
+                    return self._json(409, {"error": "intent_mismatch"})
+                original = origin.mezz.with_name("original.mp4")
+                decode = origin.pcm_decode if original == origin.audio_source else None
+                return self._peaks_locked(
+                    video_id, cache_id, key, expected, source_duration, original, decode=decode, revision_id=revision_id,
+                )
+        except SourceRestoreUnavailable:
+            raise
+        except (FileNotFoundError, lib_origin.MezzanineRequired):
+            return self._text(404, b"not found")
+        except Exception as exc:
+            _log_failed("revision-peaks", exc, video=video_id, rev=revision_id)
+            return self._text(500, b"unavailable")
+
     def _peaks_locked(
         self,
         video_id: str,
@@ -756,25 +795,25 @@ class OriginApp:
         expected: str,
         source_duration: float | None = None,
         original: Path | None = None,
+        *,
+        decode: str | None = None,
+        revision_id: str | None = None,
     ) -> tuple[int, bytes, str, dict[str, str]]:
         try:
             original = original if original is not None else self._materialize_original(cache_id, key)
             file_sha = lib_origin.sha256_file(original)
             if file_sha != expected:
                 return self._json(409, {"error": "source_key_mismatch"})
-            dest = lib_audio.presentation_pcm_path(original)
-            meta = lib_audio.presentation_meta_path(original)
-            if dest.is_file() and meta.is_file():
-                if lib_audio._reusable_presentation(dest, meta, file_sha) is None:
-                    raise RuntimeError("presentation pcm failed integrity check")
-            else:
+            dest = lib_audio.presentation_pcm_path(original, decode)
+            meta = lib_audio.presentation_meta_path(original, decode)
+            if decode is None and (not dest.is_file() or not meta.is_file()):
                 status = lib_audio.audio_track_status(original)
                 if status == "absent":
-                    return self._peaks_body(file_sha, "none", lib_audio.encode_no_audio_peaks(file_sha))
+                    return self._peaks_body(file_sha, "none", lib_audio.encode_no_audio_peaks(file_sha), revision_id)
                 with _A1_SLOT:
                     lib_audio.prepare_presentation(original)
             peaks = lib_audio.reduce_presentation_peaks(
-                original, file_sha, source_duration=source_duration
+                original, file_sha, source_duration=source_duration, decode=decode
             )
         except lib_audio.AudioRejected:
             return self._json(409, {"error": "audio_rejected"})
@@ -783,9 +822,11 @@ class OriginApp:
         except Exception as exc:
             _log_failed("source-peaks", exc, video=video_id)
             return self._text(500, b"unavailable")
-        return self._peaks_body(file_sha, "peaks", peaks)
+        return self._peaks_body(file_sha, "peaks", peaks, revision_id)
 
-    def _peaks_body(self, source_sha: str, audio: str, peaks: bytes) -> tuple[int, bytes, str, dict[str, str]]:
+    def _peaks_body(
+        self, source_sha: str, audio: str, peaks: bytes, revision_id: str | None,
+    ) -> tuple[int, bytes, str, dict[str, str]]:
         if (
             len(peaks) < lib_audio.PEAKS_HEADER_BYTES
             or len(peaks) > lib_audio.PEAKS_HEADER_BYTES + lib_audio.PEAKS_MAX_PAIR_COUNT * 2
@@ -799,6 +840,7 @@ class OriginApp:
                 "peaks": encoded,
                 "peaksSha256": hashlib.sha256(peaks).hexdigest(),
                 "sourceSha256": source_sha,
+                **({"revisionId": revision_id} if revision_id is not None else {}),
             },
         )
 
