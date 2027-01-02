@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -225,6 +226,9 @@ class SourceCacheTests(unittest.TestCase):
         return download, bind
 
     def kill_eviction(self, cache_dir, step):
+        # The child stands in for the only origin process; this test process must not hold the source open
+        # (eviction skips files any visible process holds).
+        lib_origin.close_source()
         script = "import sys; from test_source_cache import evict_until_killed; evict_until_killed(*sys.argv[1:])"
         with subprocess.Popen([sys.executable, "-c", script, str(cache_dir), str(self.objects),
                                json.dumps(self.facts), step], cwd=Path(__file__).parent,
@@ -288,6 +292,103 @@ class SourceCacheTests(unittest.TestCase):
         with path.open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_SH)
             self.assertEqual(self.evict(), "open-mapped-or-locked")
+
+    def test_keeps_file_held_by_another_process(self):
+        self.setup_cache()
+        path = self.directory / "original.mp4"
+        holders = {
+            "open": "f = open(sys.argv[1], 'rb')",
+            "mapped": "import mmap; g = open(sys.argv[1], 'rb'); f = mmap.mmap(g.fileno(), 0, access=mmap.ACCESS_READ, trackfd=False); g.close()",
+            "thread-own-fd-table": (
+                "import ctypes, os, threading\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "held = threading.Event()\n"
+                "def hold():\n"
+                "    global f\n"
+                "    try:\n"
+                "        assert libc.syscall(436, 1 << 30, (1 << 30) + 1, 2) == 0\n"
+                "        f = open(sys.argv[1], 'rb')\n"
+                "    except BaseException:\n"
+                "        print('failed', flush=True); os._exit(1)\n"
+                "    held.set()\n"
+                "    time.sleep(60)\n"
+                "threading.Thread(target=hold, daemon=True).start()\n"
+                "held.wait(30)"),
+        }
+        for kind, hold in holders.items():
+            with self.subTest(kind):
+                child = subprocess.Popen(
+                    [sys.executable, "-c", f"import sys, time\n{hold}\nprint('held', flush=True)\ntime.sleep(60)", str(path)],
+                    stdout=subprocess.PIPE, text=True)
+                try:
+                    ready, _, _ = select.select([child.stdout], [], [], 30)
+                    self.assertEqual(child.stdout.readline().strip() if ready else "timeout", "held")
+                    self.assertEqual(self.evict(), "open-mapped-or-locked")
+                    self.assertTrue(path.is_file())
+                finally:
+                    child.kill()
+                    child.wait()
+                    child.stdout.close()
+
+    def test_holder_found_after_detach_rolls_back(self):
+        self.setup_cache()
+        inode = self.directory.stat().st_ino
+        scans = iter([False, True])
+        with patch.object(source_cache, "_open_or_mapped", side_effect=lambda *_: next(scans)):
+            self.assertEqual(self.evict(), "open-mapped-or-locked")
+        self.assertEqual(self.directory.stat().st_ino, inode)
+        self.assertTrue((self.directory / "mezz.mp4").is_file())
+        work = self.app.cache / "source-cache-work"
+        self.assertEqual([p.name for p in work.iterdir()] if work.is_dir() else [], [])
+
+    def test_busy_scan_past_the_deadline_counts_as_busy(self):
+        path = self.app.cache / "probe.bin"
+        path.write_bytes(b"x")
+        info = path.stat()
+        files = {"probe": (info.st_dev, info.st_ino)}
+        # Only this process, so the result does not depend on which other processes the runner may read.
+        real_scandir = os.scandir
+
+        def only_self(target):
+            if str(target) == "/proc":
+                class One:
+                    def __enter__(self):
+                        return iter([type("E", (), {"name": str(os.getpid()), "path": f"/proc/{os.getpid()}"})()])
+
+                    def __exit__(self, *exc):
+                        return False
+
+                return One()
+            return real_scandir(target)
+
+        with patch("os.scandir", side_effect=only_self):
+            self.assertFalse(source_cache._open_or_mapped(files, time.monotonic() + 60))
+            self.assertTrue(source_cache._open_or_mapped(files, time.monotonic() - 1))
+
+    def test_abandoned_restore_temps_are_removed_but_registered_restores_are_kept(self):
+        cache = self.app.source_cache
+        work = self.app.cache / "source-cache-work"
+        work.mkdir(mode=0o700, exist_ok=True)
+
+        def temps():
+            for name in ("restore-a", "restore-live", "prove-b"):
+                (work / name).mkdir(exist_ok=True)
+                (work / name / "mezz.mp4").write_bytes(b"x")
+
+        temps()
+        cache.restoring.add("restore-live")
+        with cache.restore_slot:
+            # Cleanup does not need restore_slot, so a held slot does not stop it (and it never takes the slot).
+            cache.recover()
+        self.assertFalse((work / "restore-a").exists())
+        self.assertTrue((work / "restore-live").is_dir())
+        self.assertTrue((work / "prove-b").is_dir())
+        cache.restoring.discard("restore-live")
+        temps()
+        cache.recover(startup=True)
+        self.assertEqual(sorted(p.name for p in work.iterdir() if p.name.startswith(("restore-", "prove-"))), [])
+        self.assertTrue(cache.restore_slot.acquire(blocking=False))
+        cache.restore_slot.release()
 
     def test_keeps_live_origin_even_after_dropping_cache_entry(self):
         self.setup_cache()
@@ -443,6 +544,85 @@ class SourceCacheTests(unittest.TestCase):
                 self.assertFalse(self.directory.exists())
                 self.assertFalse(list((self.app.cache / "source-cache-work").iterdir()))
         self.assertEqual(self.prepare()[0], 200)
+
+    def test_restore_teardown_failure_still_frees_slot_and_registration(self):
+        cache = self.setup_cache()
+        self.assertEqual(self.evict(), "evicted")
+        real_drop = lib_audio.drop_source_cache
+        calls = []
+
+        def failing_drop(path):
+            calls.append(path)
+            if path.name.startswith("restore-"):
+                raise MemoryError("teardown")
+            return real_drop(path)
+
+        with patch.object(lib_audio, "drop_source_cache", side_effect=failing_drop):
+            try:
+                cache.restore(VIDEO, CACHE_ID)
+            except MemoryError:
+                pass
+        self.assertTrue(any(p.name.startswith("restore-") for p in calls))
+        self.assertEqual(cache.restoring, set())
+        self.assertTrue(cache.restore_slot.acquire(blocking=False))
+        cache.restore_slot.release()
+
+    def test_busy_scan_stops_inside_a_process_at_the_deadline(self):
+        path = self.app.cache / "probe.bin"
+        path.write_bytes(b"x")
+        info = path.stat()
+        inodes = {(os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)}
+        self.assertFalse(source_cache._process_holds(Path("/proc/self"), inodes, lambda: False))
+        self.assertTrue(source_cache._process_holds(Path("/proc/self"), inodes, lambda: True))
+
+    def test_busy_scan_streams_descriptor_tables_and_stops_at_the_deadline(self):
+        path = self.app.cache / "probe.bin"
+        path.write_bytes(b"x")
+        info = path.stat()
+        inodes = {(os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)}
+        extra = [open(os.devnull, "rb") for _ in range(300)]
+        real_scandir = os.scandir
+        yielded = []
+
+        class Counting:
+            def __init__(self, target):
+                self.inner = real_scandir(target)
+                self.fd_table = str(target).endswith("/fd")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+            def __iter__(self):
+                for entry in self.inner:
+                    if self.fd_table:
+                        yielded.append(entry.name)
+                    yield entry
+
+            def close(self):
+                self.inner.close()
+
+        checks = iter([False, False, False])
+        real_path_open = Path.open
+        maps_opened = []
+
+        def tracking_open(self_path, *args, **kwargs):
+            if self_path.name == "maps":
+                maps_opened.append(self_path)
+            return real_path_open(self_path, *args, **kwargs)
+
+        try:
+            with patch("os.scandir", side_effect=Counting), patch.object(Path, "open", tracking_open):
+                self.assertTrue(source_cache._process_holds(Path("/proc/self"), inodes, lambda: next(checks, True)))
+        finally:
+            for f in extra:
+                f.close()
+        # The deadline stopped the descriptor scan itself: some descriptors were read, not all, and maps never began.
+        self.assertGreater(len(yielded), 0)
+        self.assertLess(len(yielded), 50)
+        self.assertEqual(maps_opened, [])
 
     def test_wrong_pcm_digest_refuses_publication(self):
         cache = self.setup_cache()
