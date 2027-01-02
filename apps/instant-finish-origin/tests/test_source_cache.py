@@ -346,8 +346,24 @@ class SourceCacheTests(unittest.TestCase):
         path.write_bytes(b"x")
         info = path.stat()
         files = {"probe": (info.st_dev, info.st_ino)}
-        self.assertFalse(source_cache._open_or_mapped(files, time.monotonic() + 60))
-        self.assertTrue(source_cache._open_or_mapped(files, time.monotonic() - 1))
+        # Only this process, so the result does not depend on which other processes the runner may read.
+        real_scandir = os.scandir
+
+        def only_self(target):
+            if str(target) == "/proc":
+                class One:
+                    def __enter__(self):
+                        return iter([type("E", (), {"name": str(os.getpid()), "path": f"/proc/{os.getpid()}"})()])
+
+                    def __exit__(self, *exc):
+                        return False
+
+                return One()
+            return real_scandir(target)
+
+        with patch("os.scandir", side_effect=only_self):
+            self.assertFalse(source_cache._open_or_mapped(files, time.monotonic() + 60))
+            self.assertTrue(source_cache._open_or_mapped(files, time.monotonic() - 1))
 
     def test_abandoned_restore_temps_are_removed_but_registered_restores_are_kept(self):
         cache = self.app.source_cache
@@ -589,13 +605,24 @@ class SourceCacheTests(unittest.TestCase):
                 self.inner.close()
 
         checks = iter([False, False, False])
+        real_path_open = Path.open
+        maps_opened = []
+
+        def tracking_open(self_path, *args, **kwargs):
+            if self_path.name == "maps":
+                maps_opened.append(self_path)
+            return real_path_open(self_path, *args, **kwargs)
+
         try:
-            with patch("os.scandir", side_effect=Counting):
+            with patch("os.scandir", side_effect=Counting), patch.object(Path, "open", tracking_open):
                 self.assertTrue(source_cache._process_holds(Path("/proc/self"), inodes, lambda: next(checks, True)))
         finally:
             for f in extra:
                 f.close()
+        # The deadline stopped the descriptor scan itself: some descriptors were read, not all, and maps never began.
+        self.assertGreater(len(yielded), 0)
         self.assertLess(len(yielded), 50)
+        self.assertEqual(maps_opened, [])
 
     def test_wrong_pcm_digest_refuses_publication(self):
         cache = self.setup_cache()
