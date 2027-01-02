@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 import weakref
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -121,28 +122,80 @@ def _snapshot(root: Path) -> dict:
     return files
 
 
-def _open_or_mapped(files: dict) -> bool:
-    inodes = {(os.major(dev), os.minor(dev), ino) for dev, ino, *_ in files.values()}
-    for entry in Path("/proc/self/fd").iterdir():
-        try:
-            info = entry.stat()
-        except FileNotFoundError:
-            continue
-        if (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) in inodes:
+def _fd_tables(proc: Path):
+    # The leader's table, then every task's (threads can have their own, CLOSE_RANGE_UNSHARE). Streamed, so a caller
+    # checking a deadline between items never waits for a whole directory listing.
+    yield proc / "fd"
+    try:
+        with os.scandir(proc / "task") as tasks:
+            for task in tasks:
+                yield Path(task.path) / "fd"
+    except FileNotFoundError:
+        return
+
+
+def _process_holds(proc: Path, inodes: set, expired=lambda: False) -> bool:
+    # Raises ProcessLookupError/FileNotFoundError once the process has exited. Returns True (busy) as soon as
+    # expired() does: checked for every task, descriptor and map line, with directories streamed by os.scandir.
+    for table in _fd_tables(proc):
+        if expired():
             return True
-    with Path("/proc/self/maps").open() as maps:
+        try:
+            with os.scandir(table) as entries:
+                for entry in entries:
+                    if expired():
+                        return True
+                    try:
+                        info = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    if (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) in inodes:
+                        return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    with (proc / "maps").open("rb") as maps:
         for line in maps:
+            if expired():
+                return True
             _, _, _, dev, inode, *_ = line.split(maxsplit=5)
-            major, minor = dev.split(":")
+            major, minor = dev.split(b":")
             if (int(major, 16), int(minor, 16), int(inode)) in inodes:
+                return True
+    return False
+
+
+def _open_or_mapped(files: dict, deadline: float | None = None) -> bool:
+    # Every process the origin can see (its own PID namespace in production), so media subprocesses that
+    # outlive a use() block still count. A process that cannot be read counts as busy, and so does a scan that
+    # reaches the sweep deadline before finishing (callers may hold admission locks).
+    inodes = {(os.major(dev), os.minor(dev), ino) for dev, ino, *_ in files.values()}
+
+    def expired() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
+    with os.scandir("/proc") as procs:
+        for entry in procs:
+            if expired():
+                return True
+            if not entry.name.isdigit():
+                continue
+            try:
+                if _process_holds(Path(entry.path), inodes, expired):
+                    return True
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except Exception:
                 return True
     with Path("/proc/locks").open() as locks:
         for line in locks:
+            if expired():
+                return True
             fields = line.split()
             major, minor, inode = fields[6 if fields[1] == "->" else 5].split(":")
             if (int(major, 16), int(minor, 16), int(inode)) in inodes:
                 return True
-    return False
+    # A clear result always means the whole scan finished before the deadline.
+    return expired()
 
 
 def _pcm_identity(record: dict) -> dict:
@@ -192,6 +245,9 @@ class SourceCache:
         self.active: Counter[str] = Counter()
         self.holders = weakref.WeakValueDictionary()
         self.restore_slot = threading.Lock()
+        # restore-* temp dirs of in-flight restores; cleanup skips these and never takes restore_slot.
+        self.restoring: set[str] = set()
+        self.restoring_lock = threading.Lock()
         self.dirty: set[Path] = set()
         self.touching: set[Path] = set()
         self.epochs: Counter[str] = Counter()
@@ -343,6 +399,7 @@ class SourceCache:
         if not self.restore_slot.acquire(blocking=False):
             raise SourceRestoreUnavailable("source cache restore busy")
         temp = None
+        registered = None
         try:
             root = self.root(cache_id)
             lock = self.app._source_prepare_lock(cache_id)
@@ -355,7 +412,13 @@ class SourceCache:
             self._check_restore_source(video_id, receipt, key, sha)
             work = self.app.cache / "source-cache-work"
             work.mkdir(mode=0o700, exist_ok=True)
-            temp = Path(tempfile.mkdtemp(prefix="restore-", dir=work))
+            # Register the name before creating it, so concurrent temp cleanup can never remove this restore's dir.
+            temp_name = f"restore-{uuid.uuid4().hex}"
+            registered = temp_name
+            with self.restoring_lock:
+                self.restoring.add(temp_name)
+            temp = work / temp_name
+            temp.mkdir(mode=0o700)
             deadline = time.monotonic() + RESTORE_SECONDS
             for name in ("original.mp4", *MEZZ_FILES):
                 self.fetch(video_id, receipt, name, temp / name, deadline)
@@ -388,10 +451,17 @@ class SourceCache:
             print(f"source-cache restore-failed video={video_id} reason={type(exc).__name__}", file=sys.stderr, flush=True)
             raise SourceRestoreUnavailable("source cache restore unavailable or failed integrity verification") from exc
         finally:
-            if temp is not None:
-                lib_audio.drop_source_cache(temp)
-                shutil.rmtree(temp, ignore_errors=True)
-            self.restore_slot.release()
+            try:
+                if temp is not None:
+                    lib_audio.drop_source_cache(temp)
+                    shutil.rmtree(temp, ignore_errors=True)
+            finally:
+                # Always unregister and free the slot, even if teardown raises; a leftover temp is then an
+                # abandoned dir that the next recovery removes.
+                if registered is not None:
+                    with self.restoring_lock:
+                        self.restoring.discard(registered)
+                self.restore_slot.release()
 
     def _restore_audio(self, original: Path, mezz: Path, retained: dict, audio_index: dict) -> None:
         audio = lib_audio.audio_source_for(original, mezz)
@@ -554,10 +624,29 @@ class SourceCache:
             trash.rmdir()
         _sync(trash.parent)
 
-    def recover(self) -> None:
+    def _remove_abandoned_temps(self, work: Path, *, startup: bool) -> None:
+        # A restore-* dir is abandoned unless an in-flight restore registered it (restores register the name before
+        # creating the dir, and names are unique). prove-* dirs may belong to an in-flight eviction, so only startup
+        # (nothing running) removes them. Cleanup never takes restore_slot, so it cannot turn a restore away.
+        prefixes = ("restore-", "prove-") if startup else ("restore-",)
+        with os.scandir(work) as entries:
+            for entry in entries:
+                if not (entry.name.startswith(prefixes) and entry.is_dir(follow_symlinks=False)):
+                    continue
+                with self.restoring_lock:
+                    if entry.name in self.restoring:
+                        continue
+                try:
+                    shutil.rmtree(entry.path)
+                except OSError as exc:
+                    print(f"source-cache temp-cleanup-failed dir={entry.name} reason={type(exc).__name__}",
+                          file=sys.stderr, flush=True)
+
+    def recover(self, *, startup: bool = False) -> None:
         work = self.app.cache / "source-cache-work"
         if not work.is_dir():
             return
+        self._remove_abandoned_temps(work, startup=startup)
         with os.scandir(work) as entries:
             for entry in entries:
                 if not entry.is_dir(follow_symlinks=False):
@@ -733,7 +822,7 @@ class SourceCache:
                     if not dropped:
                         return "in-memory", 0
                     if decoder is None:
-                        if _open_or_mapped(before | exports):
+                        if _open_or_mapped(before | exports, deadline):
                             return "open-mapped-or-locked", 0
                         if time.monotonic() >= deadline:
                             return "eligibility-changed", 0
@@ -749,6 +838,10 @@ class SourceCache:
             _sync(trash)
             for directory in {path.parent for path in paths.values()}:
                 _sync(directory)
+            # Second scan after detach: the paths are gone, so nothing can newly open them; a holder that slipped
+            # past the first scan (descriptor handoff, fork) is caught here and the detach is rolled back.
+            if _open_or_mapped(before | exports, deadline):
+                return "open-mapped-or-locked", 0
             try:
                 confirmed = eligible()
             except Exception:
